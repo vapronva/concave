@@ -16,18 +16,10 @@ const (
 	retryCap     = time.Minute
 )
 
-type Config struct {
-	SecurePort int
-	CertDir    string
-}
-
-func Run(ctx context.Context, cfg Config, prov *FunrunProvider, log *slog.Logger) {
-	args := []string{
-		fmt.Sprintf("--secure-port=%d", cfg.SecurePort),
-		fmt.Sprintf("--cert-dir=%s", cfg.CertDir),
-	}
+func Run(ctx context.Context, securePort int, prov *FunrunProvider, log *slog.Logger) {
+	args := []string{fmt.Sprintf("--secure-port=%d", securePort), "--cert-dir="}
 	log.InfoContext(ctx, "bigbrain: custom-metrics apiserver starting",
-		"securePort", cfg.SecurePort, "metric", MetricName)
+		"securePort", securePort, "metric", MetricName)
 	for backoff := retryInitial; ; backoff = min(backoff+backoff, retryCap) {
 		err := serve(ctx, args, prov)
 		if ctx.Err() != nil {

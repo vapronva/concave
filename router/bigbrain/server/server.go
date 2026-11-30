@@ -155,11 +155,11 @@ func (s *Server) handleUsageQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 func bearerToken(authHeader string) string {
-	scheme, token, ok := strings.Cut(strings.TrimSpace(authHeader), " ")
+	scheme, token, ok := strings.Cut(strings.Trim(authHeader, " \t"), " ")
 	if !ok || !strings.EqualFold(scheme, "bearer") {
 		return ""
 	}
-	token = strings.TrimSpace(token)
+	token = strings.Trim(token, " \t")
 	if token == "" || strings.ContainsAny(token, " \t") {
 		return ""
 	}

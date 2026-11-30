@@ -49,12 +49,17 @@ func (c *Client) Leadership(ctx context.Context, base string) (Leadership, error
 	if err != nil {
 		return Leadership{}, err
 	}
-	status, body, err := do(c.http, req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return Leadership{}, err
 	}
-	if status != http.StatusOK {
-		return Leadership{}, fmt.Errorf("leadership %s: status %d: %s", base, status, bytes.TrimSpace(body))
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	if err != nil {
+		return Leadership{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Leadership{}, fmt.Errorf("leadership %s: status %d: %s", base, resp.StatusCode, bytes.TrimSpace(body))
 	}
 	var l Leadership
 	if derr := json.Unmarshal(body, &l); derr != nil {
@@ -97,11 +102,12 @@ func (c *Client) post(ctx context.Context, deployment, url string) (int, bool, e
 		return 0, false, err
 	}
 	c.setControlPlaneToken(req, deployment)
-	status, _, err := do(hc, req)
-	if status == 0 {
+	resp, err := hc.Do(req)
+	if err != nil {
 		return 0, written.Load(), err
 	}
-	return status, true, nil
+	_ = resp.Body.Close()
+	return resp.StatusCode, true, nil
 }
 
 type trackedConn struct {
@@ -116,19 +122,6 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		c.written.Store(true)
 	}
 	return n, err
-}
-
-func do(hc *http.Client, req *http.Request) (int, []byte, error) {
-	resp, err := hc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, body, nil
 }
 
 func (c *Client) setControlPlaneToken(req *http.Request, deployment string) {

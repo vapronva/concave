@@ -37,7 +37,6 @@ const (
 	actuationDrainSlack    = 5 * time.Second
 
 	defaultMetricsAPIServerPort = 6443
-	metricsAPIServerCertDir     = "/var/run/bigbrain-apiserver"
 	metricsScrapeInterval       = 5 * time.Second
 )
 
@@ -207,23 +206,19 @@ func startMetricsAPIServer(
 	if securePort < 1 || securePort > 65535 {
 		badEnv("BIGBRAIN_METRICS_APISERVER_PORT", strconv.Itoa(securePort), errors.New("must be in 1..65535"))
 	}
-	cfg := apiserver.Config{
-		SecurePort: securePort,
-		CertDir:    metricsAPIServerCertDir,
-	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		apiserver.NewScraper(k8s.Clientset(), namespaces, prov, metricsScrapeInterval, log).Run(ctx)
 	})
 	wg.Go(func() {
-		apiserver.Run(ctx, cfg, prov, log)
+		apiserver.Run(ctx, securePort, prov, log)
 	})
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(done)
 	}()
-	log.InfoContext(ctx, "bigbrain: custom-metrics apiserver enabled", "port", cfg.SecurePort)
+	log.InfoContext(ctx, "bigbrain: custom-metrics apiserver enabled", "port", securePort)
 	return done
 }
 
@@ -241,6 +236,7 @@ func loadDeploymentTokens(
 	log *slog.Logger,
 ) (map[string]string, map[string]string, error) {
 	controlPlaneTokens := make(map[string]string, len(deployments))
+	controlPlaneOwner := make(map[string]string, len(deployments))
 	usageTokens := make(map[string]string, len(deployments))
 	for i, d := range deployments {
 		name := fmt.Sprintf("BIGBRAIN_CONTROL_PLANE_TOKEN_%d", i)
@@ -252,6 +248,7 @@ func loadDeploymentTokens(
 			return nil, nil, fmt.Errorf("%s contains whitespace or control characters", name)
 		}
 		controlPlaneTokens[d.name] = token
+		controlPlaneOwner[token] = d.name
 		name = fmt.Sprintf("BIGBRAIN_USAGE_TOKEN_%d", i)
 		if usage := env(name, ""); usage != "" {
 			if !headerSafe(usage) {
@@ -262,6 +259,11 @@ func loadDeploymentTokens(
 	}
 	if shared := sharedTokens(deployments, controlPlaneTokens); len(shared) > 0 {
 		return nil, nil, fmt.Errorf("deployments %v share a control-plane token", shared)
+	}
+	for _, d := range deployments {
+		if owner, ok := controlPlaneOwner[usageTokens[d.name]]; ok && owner != d.name {
+			return nil, nil, fmt.Errorf("usage token of %s is the control-plane token of %s", d.name, owner)
+		}
 	}
 	for _, names := range sharedTokens(deployments, usageTokens) {
 		log.Error("bigbrain: deployments share a usage token; their usage endpoints stay closed", "deployments", names)

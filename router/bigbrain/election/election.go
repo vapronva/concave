@@ -151,6 +151,9 @@ func (c *Controller) reconcile(ctx context.Context, name string, st *deploymentS
 		c.log.InfoContext(ctx, "election: discovery recovered", "deployment", name)
 	}
 	obs := c.pollAll(ctx, name, pods)
+	if ctx.Err() != nil {
+		return
+	}
 	now := time.Now()
 	c.logPollTransitions(ctx, name, st, obs)
 	c.rememberTransitions(st, obs, now)

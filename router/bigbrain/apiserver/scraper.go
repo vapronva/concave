@@ -136,10 +136,16 @@ func (s *Scraper) logTransitions(
 			s.log.InfoContext(ctx, "scraper: pod scrape recovered", "namespace", pod.Namespace, "pod", pod.Name)
 		}
 	}
-	s.failing = make(map[types.NamespacedName]struct{}, len(failed))
+	failing := make(map[types.NamespacedName]struct{}, len(failed))
 	for pod := range failed {
-		s.failing[pod] = struct{}{}
+		failing[pod] = struct{}{}
 	}
+	for pod := range s.failing {
+		if _, down := s.listDown[pod.Namespace]; down {
+			failing[pod] = struct{}{}
+		}
+	}
+	s.failing = failing
 }
 
 func (s *Scraper) scrapeNamespace(

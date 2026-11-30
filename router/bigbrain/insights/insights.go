@@ -254,7 +254,7 @@ func aggregateOCC(rows []Row) [][]any {
 }
 
 func buildOCCRow(udfID, comp, occTable, kind string, grp []Row) []any {
-	hourly := bucket(timestampsOf(grp))
+	hourly := bucket(grp)
 	sort.Slice(grp, func(i, j int) bool { return grp[i].TS.After(grp[j].TS) })
 	occCalls := len(grp)
 	if len(grp) > maxRecentPerGroup {
@@ -358,7 +358,7 @@ func (d readDimension) row(udfID, comp string, grp []Row) ([]any, bool) {
 		kind = d.kindLimit
 	}
 	count := len(rows)
-	hourly := bucket(timestampsOf(rows))
+	hourly := bucket(rows)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].TS.After(rows[j].TS) })
 	if len(rows) > maxRecentPerGroup {
 		rows = rows[:maxRecentPerGroup]
@@ -423,18 +423,10 @@ func groupByRead(rows []Row) map[readKey][]Row {
 	return g
 }
 
-func timestampsOf(grp []Row) []time.Time {
-	times := make([]time.Time, 0, len(grp))
-	for _, r := range grp {
-		times = append(times, r.TS)
-	}
-	return times
-}
-
-func bucket(times []time.Time) []hourlyCount {
+func bucket(rows []Row) []hourlyCount {
 	counts := make(map[string]int)
-	for _, t := range times {
-		counts[t.UTC().Format("2006-01-02 15:00:00")]++
+	for _, r := range rows {
+		counts[r.TS.UTC().Format("2006-01-02 15:00:00")]++
 	}
 	out := make([]hourlyCount, 0, len(counts))
 	for hour, count := range counts {

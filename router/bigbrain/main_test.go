@@ -79,6 +79,16 @@ func TestLoadDeploymentTokens_SharedTokens(t *testing.T) {
 	if len(usage) != 1 || usage["b"] != "usage-b" {
 		t.Fatalf("deployments sharing a usage token must lose it, got %v", usage)
 	}
+	t.Setenv("BIGBRAIN_USAGE_TOKEN_0", "cp-a")
+	if _, _, err = loadDeploymentTokens(deployments, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("one deployment reusing its own control-plane token must not refuse boot: %v", err)
+	}
+	t.Setenv("BIGBRAIN_USAGE_TOKEN_1", "cp-a")
+	if _, _, err = loadDeploymentTokens(deployments, slog.New(slog.DiscardHandler)); err == nil ||
+		!strings.Contains(err.Error(), "usage token of b is the control-plane token of a") {
+		t.Fatalf("a usage token that is another deployment's control-plane token must refuse boot, got %v", err)
+	}
+	t.Setenv("BIGBRAIN_USAGE_TOKEN_1", "usage-b")
 	t.Setenv("BIGBRAIN_CONTROL_PLANE_TOKEN_2", "cp-a")
 	if _, _, err = loadDeploymentTokens(deployments, slog.New(slog.DiscardHandler)); err == nil ||
 		!strings.Contains(err.Error(), "[a c]") {
