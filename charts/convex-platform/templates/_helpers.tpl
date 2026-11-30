@@ -15,15 +15,11 @@ app.kubernetes.io/name: {{ include "convex.name" . | quote }}
 app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
-{{- define "convex.labels" -}}
-helm.sh/chart: {{ include "convex.chart" . }}
-{{ include "convex.selectorLabels" . }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-app.kubernetes.io/part-of: convex
-{{- end -}}
-
 {{- define "convex.componentLabels" -}}
-{{ include "convex.labels" .ctx }}
+helm.sh/chart: {{ include "convex.chart" .ctx }}
+{{ include "convex.selectorLabels" .ctx }}
+app.kubernetes.io/managed-by: {{ .ctx.Release.Service }}
+app.kubernetes.io/part-of: convex
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
@@ -35,10 +31,18 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "convex.usherName" -}}{{ include "convex.fullname" . }}-usher{{- end -}}
 {{- define "convex.bigbrainName" -}}{{ include "convex.fullname" . }}-bigbrain{{- end -}}
 
+{{- define "convex.deploymentName" -}}
+{{- $name := required "deployments[].name is required" .name -}}
+{{- if not (kindIs "string" $name) -}}
+{{- fail (printf "deployments[].name must be a string, not a YAML %s: quote it or use --set-string" (kindOf $name)) -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
+
 {{- define "convex.bigbrainDeployments" -}}
 {{- $pairs := list -}}
 {{- range .Values.deployments -}}
-{{- $name := required "deployments[].name is required" .name -}}
+{{- $name := include "convex.deploymentName" . -}}
 {{- $namespace := required "deployments[].namespace is required" .namespace -}}
 {{- $pairs = append $pairs (printf "%s=%s" $name $namespace) -}}
 {{- end -}}
@@ -98,30 +102,26 @@ nodeAffinity:
 {{- end -}}
 
 {{- define "convex.updateStrategy" -}}
-{{- $s := .strategy | default dict -}}
-{{- $type := $s.type | default .type -}}
-{{- if not (has $type (list "RollingUpdate" "Recreate")) -}}
-{{- fail (printf "updateStrategy.type=%q is invalid; use RollingUpdate or Recreate" $type) -}}
+{{- if not (has .type (list "RollingUpdate" "Recreate")) -}}
+{{- fail (printf "updateStrategy.type=%q is invalid; use RollingUpdate or Recreate" .type) -}}
 {{- end -}}
 strategy:
-  type: {{ $type }}
-  {{- if eq $type "RollingUpdate" }}
-  {{- $ru := $s.rollingUpdate | default dict }}
+  type: {{ .type }}
+  {{- if and (eq .type "RollingUpdate") .rollingUpdate }}
   rollingUpdate:
-    maxUnavailable: {{ dig "maxUnavailable" .maxUnavailable $ru }}
-    maxSurge: {{ dig "maxSurge" .maxSurge $ru }}
+    maxUnavailable: {{ .rollingUpdate.maxUnavailable }}
+    maxSurge: {{ .rollingUpdate.maxSurge }}
   {{- end }}
 {{- end -}}
 
-{{- define "convex-platform.image" -}}
-{{- $ctx := .ctx -}}
-{{- $spec := .spec -}}
-{{- $registry := $ctx.Values.image.registry -}}
-{{- $repo := $spec.repository -}}
-{{- $tag := required "usher.image.tag and bigbrain.image.tag are required" $spec.tag -}}
-{{- $ref := $repo -}}
-{{- if $registry -}}
-{{- $ref = printf "%s/%s" $registry $repo -}}
+{{- define "convex.image" -}}
+{{- $tag := required (printf "%s.image.tag is required" .component) .spec.tag -}}
+{{- if not (kindIs "string" $tag) -}}
+{{- fail (printf "%s.image.tag must be a string, not a YAML %s: quote it or use --set-string" .component (kindOf $tag)) -}}
+{{- end -}}
+{{- $ref := .spec.repository -}}
+{{- with .ctx.Values.image.registry -}}
+{{- $ref = printf "%s/%s" . $ref -}}
 {{- end -}}
 {{- printf "%s:%s" $ref $tag -}}
 {{- end -}}

@@ -1,4 +1,10 @@
 {{- if .Values.ingress.ckic.enabled }}
+{{- $usher := printf "http://%s.%s.svc.cluster.local.:%v" .Values.ingress.usherService.name .Values.ingress.usherService.namespace .Values.ingress.usherService.port }}
+{{- $cors := .Values.ingress.ckic.cors }}
+{{- $vhosts := list (dict "host" (required "hosts.api is required" .Values.hosts.api) "cors" $cors.api "upstream" $usher) (dict "host" .Values.hosts.site "cors" $cors.site "upstream" $usher) }}
+{{- if and .Values.dashboard.enabled .Values.hosts.dashboard }}
+{{- $vhosts = append $vhosts (dict "host" .Values.hosts.dashboard "cors" $cors.dashboard "upstream" (printf "http://%s.%s.svc.cluster.local.:%v" (include "convex.dashboardName" .) .Release.Namespace .Values.dashboard.port)) }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -11,33 +17,15 @@ metadata:
 
 data:
   Caddyfile: |
-    {{ required "hosts.api is required" .Values.hosts.api }}:443 {
+    {{- range $vhosts }}
+    {{ .host }}:443 {
       import basic-compression-set
       import default-headers-set-custom
       header * {
         X-Robots-Tag "noindex, noarchive, nofollow"
       }
-      {{- with .Values.ingress.ckic.cors.api }}{{ include "convex.ckicCors" . | nindent 6 }}{{- end }}
-      import reverse-proxy-xri-hd http://{{ .Values.ingress.usherService.name }}.{{ .Values.ingress.usherService.namespace }}.svc.cluster.local.:{{ .Values.ingress.usherService.port }}
-    }
-    {{ .Values.hosts.site }}:443 {
-      import basic-compression-set
-      import default-headers-set-custom
-      header * {
-        X-Robots-Tag "noindex, noarchive, nofollow"
-      }
-      {{- with $.Values.ingress.ckic.cors.site }}{{ include "convex.ckicCors" . | nindent 6 }}{{- end }}
-      import reverse-proxy-xri-hd http://{{ $.Values.ingress.usherService.name }}.{{ $.Values.ingress.usherService.namespace }}.svc.cluster.local.:{{ $.Values.ingress.usherService.port }}
-    }
-    {{- if and .Values.dashboard.enabled .Values.hosts.dashboard }}
-    {{ .Values.hosts.dashboard }}:443 {
-      import basic-compression-set
-      import default-headers-set-custom
-      header * {
-        X-Robots-Tag "noindex, noarchive, nofollow"
-      }
-      {{- with $.Values.ingress.ckic.cors.dashboard }}{{ include "convex.ckicCors" . | nindent 6 }}{{- end }}
-      import reverse-proxy-xri-hd http://{{ include "convex.dashboardName" $ }}.{{ $.Release.Namespace }}.svc.cluster.local.:{{ $.Values.dashboard.port }}
+      {{- with .cors }}{{ include "convex.ckicCors" . | nindent 6 }}{{- end }}
+      import reverse-proxy-xri-hd {{ .upstream }}
     }
     {{- end }}
 {{- end }}

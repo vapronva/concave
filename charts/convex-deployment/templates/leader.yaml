@@ -1,3 +1,6 @@
+{{- if not (kindIs "string" (required "instance.name is required" .Values.instance.name)) }}
+{{- fail (printf "instance.name must be a string, not a YAML %s: quote it or use --set-string" (kindOf .Values.instance.name)) }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -10,7 +13,10 @@ metadata:
 spec:
   replicas: 1
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "leader") | nindent 6 }}
@@ -28,6 +34,7 @@ spec:
       {{- end }}
       terminationGracePeriodSeconds: 40
       automountServiceAccountToken: false
+      shareProcessNamespace: true
       containers:
         {{- include "convex.backendContainer" (dict "ctx" . "role" "leader" "probeInitialDelaySeconds" 10 "resourcesKey" "leader") | nindent 8 }}
       volumes:

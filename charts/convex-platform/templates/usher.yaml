@@ -12,7 +12,10 @@
 {{- end -}}
 {{- $usherDeployments := list -}}
 {{- range $deployments -}}
-{{- $usherDeployments = append $usherDeployments (dict "name" .name "host" .host "siteHost" (required "deployments[].siteHost is required: usher serves HTTP actions only on the site host" .siteHost)) -}}
+{{- $name := include "convex.deploymentName" . -}}
+{{- $host := required "deployments[].host is required: usher refuses to start without one" .host -}}
+{{- $siteHost := required "deployments[].siteHost is required: usher serves HTTP actions only on the site host" .siteHost -}}
+{{- $usherDeployments = append $usherDeployments (dict "name" $name "host" $host "siteHost" $siteHost) -}}
 {{- end -}}
 {{- $usherConfig := dict "deployments" $usherDeployments -}}
 ---
@@ -41,7 +44,7 @@ metadata:
 
 spec:
   replicas: {{ $u.replicas }}
-  {{- include "convex.updateStrategy" (dict "strategy" $u.updateStrategy "type" "RollingUpdate" "maxUnavailable" 0 "maxSurge" 1) | nindent 2 }}
+  {{- include "convex.updateStrategy" $u.updateStrategy | nindent 2 }}
   selector:
     matchLabels:
       {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "usher") | nindent 6 }}
@@ -72,7 +75,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: usher
-          image: {{ include "convex-platform.image" (dict "ctx" . "spec" $u.image) | quote }}
+          image: {{ include "convex.image" (dict "ctx" . "component" "usher" "spec" $u.image) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --config=/etc/usher/config.json

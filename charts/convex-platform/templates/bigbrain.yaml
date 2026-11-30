@@ -84,7 +84,7 @@ spec:
       terminationGracePeriodSeconds: {{ $b.terminationGracePeriodSeconds }}
       serviceAccountName: {{ include "convex.bigbrainName" . }}
       {{- $nodeLoss := list (dict "key" "node.kubernetes.io/unreachable" "operator" "Exists" "effect" "NoExecute" "tolerationSeconds" 30) (dict "key" "node.kubernetes.io/not-ready" "operator" "Exists" "effect" "NoExecute" "tolerationSeconds" 30) }}
-      {{- with include "convex.podScheduling" (merge (dict "tolerations" (concat ($b.tolerations | default list) $nodeLoss)) $b) }}{{- . | nindent 6 }}{{- end }}
+      {{- with include "convex.podScheduling" (merge (dict "tolerations" (concat $nodeLoss ($b.tolerations | default list))) $b) }}{{- . | nindent 6 }}{{- end }}
       {{- if $b.affinity }}
       affinity:
         {{- toYaml $b.affinity | nindent 8 }}
@@ -94,7 +94,7 @@ spec:
       {{- end }}
       containers:
         - name: bigbrain
-          image: {{ include "convex-platform.image" (dict "ctx" . "spec" $b.image) | quote }}
+          image: {{ include "convex.image" (dict "ctx" . "component" "bigbrain" "spec" $b.image) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: BIGBRAIN_ADDR

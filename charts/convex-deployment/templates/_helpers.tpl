@@ -46,6 +46,7 @@ app.kubernetes.io/component: {{ .component }}
 @cors_origin header_regexp Origin {{ $regexp }}
 @cors_preflight {
   method OPTIONS
+  header Access-Control-Request-Method *
   header_regexp Origin {{ $regexp }}
 }
 header @cors_origin {
@@ -56,6 +57,9 @@ header @cors_origin {
 {{- with .exposeHeaders }}
   Access-Control-Expose-Headers {{ . | quote }}
 {{- end }}
+  defer
+}
+header {
   +Vary "Origin"
   defer
 }
@@ -66,7 +70,7 @@ header @cors_preflight {
 {{- if .allowCredentials }}
   Access-Control-Allow-Credentials "true"
 {{- end }}
-  Access-Control-Max-Age {{ ternary (int64 .maxAge) 86400 (not (or (kindIs "invalid" .maxAge) (eq (toString .maxAge) ""))) | quote }}
+  Access-Control-Max-Age {{ ternary (int64 .maxAge) 86400 (eq (include "convex.set" .maxAge) "1") | quote }}
   Vary "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
 }
 respond @cors_preflight 204
@@ -87,6 +91,9 @@ respond @cors_preflight 204
 {{- $registry := default $top.registry $spec.registry -}}
 {{- $repo := default $top.repository $spec.repository -}}
 {{- $tag := $spec.tag | default $top.tag | required "image.tag is required" -}}
+{{- if not (kindIs "string" $tag) -}}
+{{- fail (printf "image tag %v (%s) must be a string: quote it in YAML or use --set-string" $tag (kindOf $tag)) -}}
+{{- end -}}
 {{- $ref := $repo -}}
 {{- if $registry -}}
 {{- $ref = printf "%s/%s" $registry $repo -}}
@@ -159,10 +166,6 @@ strategy:
 convex/component: backend
 convex/instance: {{ required "instance.name is required" $ctx.Values.instance.name | quote }}
 convex/role: {{ .role }}
-{{- end -}}
-
-{{- define "convex.componentDiscoveryLabel" -}}
-convex/component: {{ .component }}
 {{- end -}}
 
 {{- define "convex.storageMountPath" -}}
@@ -266,7 +269,9 @@ seccompProfile:
   env:
     - name: CONVEX_BACKEND_ROLE
       value: {{ .role }}
-    {{- range $name, $value := dict "DISABLE_BEACON" "true" "DATA_DIR" (include "convex.storageMountPath" $ctx) }}
+    {{- $defaults := dict "DISABLE_BEACON" "true" "DATA_DIR" (include "convex.storageMountPath" $ctx) }}
+    {{- if $ctx.Values.funrun.enabled }}{{ $_ := set $defaults "MAX_BACKEND_RPC_REQUEST_SIZE" "134217728" }}{{ end }}
+    {{- range $name, $value := $defaults }}
     {{- if not (hasKey $extraNames $name) }}
     - name: {{ $name }}
       value: {{ $value | quote }}
@@ -308,7 +313,7 @@ seccompProfile:
     periodSeconds: 5
     failureThreshold: 3
   livenessProbe:
-    tcpSocket: { port: cloud }
+    httpGet: { path: /instance/leadership, port: cloud }
     periodSeconds: 20
   {{- with (index $ctx.Values.resources .resourcesKey) }}
   resources:
@@ -342,7 +347,11 @@ seccompProfile:
   value: {{ int64 .Values.allocator.arenaMax | quote }}
 {{- end }}
 - name: V8_ACTION_USER_TIMEOUT_SECS
-  value: {{ ternary .Values.backend.actionUserTimeoutSeconds 600 (eq (include "convex.set" .Values.backend.actionUserTimeoutSeconds) "1") | int64 | quote }}
+  value: {{ include "convex.actionUserTimeoutSeconds" . | quote }}
+{{- end -}}
+
+{{- define "convex.actionUserTimeoutSeconds" -}}
+{{- ternary .Values.backend.actionUserTimeoutSeconds 600 (eq (include "convex.set" .Values.backend.actionUserTimeoutSeconds) "1") | int64 -}}
 {{- end -}}
 
 {{- define "convex.backendTunableEnv" -}}
