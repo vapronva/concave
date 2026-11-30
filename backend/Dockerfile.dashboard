@@ -75,9 +75,7 @@ ARG MIRROR_DEBIAN_URL=""
 
 ARG MIRROR_DEBIAN_FALLBACK_URL=""
 
-COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
-
-RUN echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 && \
+RUN --mount=type=bind,from=tools,source=/usr/local/bin/pkg-base-setup,target=/usr/local/bin/pkg-base-setup echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 && \
       pkg-base-setup && \
       rm --recursive --force /var/lib/apt/lists/*
 

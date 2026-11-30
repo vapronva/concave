@@ -85,7 +85,7 @@ RUN --mount=type=cache,target=/convex/target/ \
     --mount=type=cache,target=/usr/local/cargo/git/checkouts \
     --mount=type=cache,target=/usr/local/cargo/registry/ <<EOF
 set -o errexit -o nounset -o xtrace
-cargo build --locked --release --package local_backend --bin convex-local-backend --package keybroker --bin generate_key --package funrun_server --bin convex-funrun
+CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true CARGO_BUILD_FINGERPRINT=content cargo build --locked --release --package local_backend --bin convex-local-backend --package keybroker --bin generate_key --package funrun_server --bin convex-funrun
 cp target/release/convex-local-backend target/release/generate_key target/release/convex-funrun /convex/
 strip /convex/convex-local-backend /convex/generate_key /convex/convex-funrun
 EOF
@@ -98,9 +98,7 @@ ARG MIRROR_UBUNTU_URL=""
 
 ARG MIRROR_UBUNTU_FALLBACK_URL=""
 
-COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
-
-RUN <<EOF
+RUN --mount=type=bind,from=tools,source=/usr/local/bin/pkg-base-setup,target=/usr/local/bin/pkg-base-setup <<EOF
 set -o errexit -o nounset -o xtrace
 echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
 pkg-base-setup

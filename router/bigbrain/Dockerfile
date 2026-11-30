@@ -33,9 +33,7 @@ ARG MIRROR_ALPINE_URL=""
 
 ARG MIRROR_ALPINE_FALLBACK_URL=""
 
-COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
-
-RUN pkg-base-setup
+RUN --mount=type=bind,from=tools,source=/usr/local/bin/pkg-base-setup,target=/usr/local/bin/pkg-base-setup pkg-base-setup
 
 COPY --from=build /bigbrain /bigbrain
 

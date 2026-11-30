@@ -25,7 +25,12 @@ data:
         X-Robots-Tag "noindex, noarchive, nofollow"
       }
       {{- with .cors }}{{ include "convex.ckicCors" . | nindent 6 }}{{- end }}
-      import reverse-proxy-xri-hd {{ .upstream }}
+      reverse_proxy {{ .upstream }} {
+        header_up X-Real-IP {client_ip}
+        transport http {
+          compression off
+        }
+      }
     }
     {{- end }}
 {{- end }}
