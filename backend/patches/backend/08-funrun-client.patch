@@ -1,9 +1,9 @@
 diff --git a/crates/common/src/http/concave.rs b/crates/common/src/http/concave.rs
 new file mode 100644
-index 000000000..c25137b9d
+index 000000000..145d61789
 --- /dev/null
 +++ b/crates/common/src/http/concave.rs
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,29 @@
 +use axum::Router;
 +
 +use super::ConvexHttpService;
@@ -13,6 +13,7 @@ index 000000000..c25137b9d
 +pub const CONVEX_ROOT_REQUEST_HEADER: &str = "Convex-Root-Request";
 +pub const CONVEX_ACTION_FUNCTION_NAME_HEADER: &str = "Convex-Action-Function-Name";
 +pub const CONVEX_DEFERRED_AUTH_ERROR_HEADER: &str = "Convex-Deferred-Auth-Error";
++pub const FUNRUN_CALLBACK_PREFIX: &str = "/instance/funrun";
 +
 +impl ConvexHttpService {
 +    pub fn into_router(self) -> Router {
@@ -23,6 +24,14 @@ index 000000000..c25137b9d
 +            self.router
 +        }
 +    }
++}
++
++pub fn is_unsent_cancel(status: &tonic::Status) -> bool {
++    std::iter::successors(std::error::Error::source(status), |&error| error.source()).any(|error| {
++        error
++            .downcast_ref::<hyper::Error>()
++            .is_some_and(hyper::Error::is_canceled)
++    })
 +}
 diff --git a/crates/common/src/http/mod.rs b/crates/common/src/http/mod.rs
 index dafe764d1..189a5dedf 100644
@@ -120,10 +129,10 @@ index 1039e72da..3340a8431 100644
  #[async_trait]
 diff --git a/crates/function_runner/src/remote.rs b/crates/function_runner/src/remote.rs
 new file mode 100644
-index 000000000..b270ea552
+index 000000000..cd05cc12c
 --- /dev/null
 +++ b/crates/function_runner/src/remote.rs
-@@ -0,0 +1,1082 @@
+@@ -0,0 +1,1054 @@
 +use std::{
 +    collections::{
 +        BTreeMap,
@@ -157,6 +166,10 @@ index 000000000..b270ea552
 +        ExecutionId,
 +    },
 +    grpc::is_connect_error,
++    http::concave::{
++        is_unsent_cancel,
++        FUNRUN_CALLBACK_PREFIX,
++    },
 +    identity::InertIdentity,
 +    log_lines::LogLine,
 +    runtime::{
@@ -236,7 +249,14 @@ index 000000000..b270ea552
 +};
 +use usage_tracking::FunctionUsageStats;
 +
-+use self::snapshot_rpc::SnapshotPins;
++use self::{
++    proto::{
++        env_vars_to_proto,
++        index_last_modified_to_proto,
++        writes_to_proto,
++    },
++    snapshot_rpc::SnapshotPins,
++};
 +use crate::{
 +    server::{
 +        FunctionMetadata,
@@ -255,6 +275,7 @@ index 000000000..b270ea552
 +const FUNRUN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
 +const FUNRUN_MAX_ATTEMPTS: u32 = 3;
 +const FUNRUN_MAX_NOT_SENT_RETRIES: u32 = 8;
++const FUNRUN_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 +const FUNRUN_EMPTY_ENDPOINTS_FAIL_FAST: Duration = Duration::from_secs(30);
 +const FUNRUN_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 +const FUNRUN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -265,7 +286,12 @@ index 000000000..b270ea552
 +    "Funrun client RPC attempt retries, by reason",
 +    &["reason"]
 +);
-+fn log_funrun_client_retry(reason: &'static str) {
++fn log_funrun_client_retry(reason: RetryReason) {
++    let reason = match reason {
++        RetryReason::NotSent => "not_sent",
++        RetryReason::RejectedBeforeExecution => "rejected_before_execution",
++        RetryReason::Transport => "transport",
++    };
 +    log_counter_with_labels(
 +        &FUNRUN_CLIENT_RETRY_TOTAL,
 +        1,
@@ -331,7 +357,7 @@ index 000000000..b270ea552
 +    rt: &RT,
 +    host: String,
 +    port: u16,
-+    tx: tokio::sync::mpsc::Sender<Change<SocketAddr, Endpoint>>,
++    tx: mpsc::Sender<Change<SocketAddr, Endpoint>>,
 +    empty_since: watch::Sender<Option<Instant>>,
 +) {
 +    let refresh_rt = rt.clone();
@@ -339,27 +365,7 @@ index 000000000..b270ea552
 +        let mut current = BTreeSet::new();
 +        loop {
 +            match lookup_host((host.as_str(), port)).await {
-+                Ok(addrs) => {
-+                    let unique: BTreeSet<SocketAddr> = addrs.collect();
-+                    if !unique.is_empty() {
-+                        let mut next: BTreeSet<SocketAddr> =
-+                            unique.intersection(&current).copied().collect();
-+                        for addr in unique.difference(&current) {
-+                            if let Ok(endpoint) = funrun_endpoint(&format!("http://{addr}"))
-+                                && tx.send(Change::Insert(*addr, endpoint)).await.is_ok()
-+                            {
-+                                next.insert(*addr);
-+                            }
-+                        }
-+                        for addr in current.difference(&unique) {
-+                            let _ = tx.send(Change::Remove(*addr)).await;
-+                        }
-+                        if next != current {
-+                            tracing::info!("[funrun-lb] p2c across {} endpoint(s)", next.len());
-+                            current = next;
-+                        }
-+                    }
-+                },
++                Ok(addrs) => update_endpoints(&tx, &mut current, addrs.collect()).await,
 +                Err(e) => {
 +                    tracing::warn!("[funrun-lb] DNS resolution for {host}:{port} failed: {e}")
 +                },
@@ -370,6 +376,31 @@ index 000000000..b270ea552
 +            refresh_rt.wait(*FUNRUN_LB_REFRESH_INTERVAL).await;
 +        }
 +    });
++}
++
++async fn update_endpoints(
++    tx: &mpsc::Sender<Change<SocketAddr, Endpoint>>,
++    current: &mut BTreeSet<SocketAddr>,
++    resolved: BTreeSet<SocketAddr>,
++) {
++    if resolved.is_empty() {
++        return;
++    }
++    let mut next: BTreeSet<SocketAddr> = resolved.intersection(current).copied().collect();
++    for addr in resolved.difference(current) {
++        if let Ok(endpoint) = funrun_endpoint(&format!("http://{addr}"))
++            && tx.send(Change::Insert(*addr, endpoint)).await.is_ok()
++        {
++            next.insert(*addr);
++        }
++    }
++    for addr in current.difference(&resolved) {
++        let _ = tx.send(Change::Remove(*addr)).await;
++    }
++    if next != *current {
++        tracing::info!("[funrun-lb] p2c across {} endpoint(s)", next.len());
++        *current = next;
++    }
 +}
 +
 +pub struct RemoteFunctionRunner<RT: Runtime> {
@@ -388,17 +419,23 @@ index 000000000..b270ea552
 +enum AttemptFailure {
 +    NotSent(anyhow::Error),
 +    Rpc(tonic::Status),
++    MidStream(tonic::Status),
 +    TimedOut,
 +    Internal(anyhow::Error),
 +}
 +
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum RetryReason {
++    NotSent,
++    RejectedBeforeExecution,
++    Transport,
++}
++
 +impl AttemptFailure {
-+    fn from_status(status: tonic::Status) -> Self {
-+        let message = if is_connect_error(&status) {
++    fn from_open_status(status: tonic::Status) -> Self {
++        let message = if is_connect_error(&status) || is_unsent_cancel(&status) {
 +            "funrun connection failed before the request was sent"
-+        } else if status.code() == tonic::Code::Unauthenticated
-+            && status_error_metadata(&status).is_none()
-+        {
++        } else if status.code() == tonic::Code::Unauthenticated && status.details().is_empty() {
 +            "funrun rejected the request before decoding it"
 +        } else {
 +            return Self::Rpc(status);
@@ -411,45 +448,43 @@ index 000000000..b270ea552
 +        )
 +    }
 +
-+    fn retry_reason(&self, udf_type: UdfType) -> Option<&'static str> {
-+        let has_deadline = has_deadline(udf_type);
++    fn retry_reason(&self, udf_type: UdfType) -> Option<RetryReason> {
 +        match self {
-+            Self::NotSent(_) => Some("not_sent"),
-+            Self::TimedOut => has_deadline.then_some("timeout"),
++            Self::NotSent(_) => Some(RetryReason::NotSent),
 +            Self::Rpc(status)
 +                if status_error_metadata(status)
 +                    .is_some_and(|metadata| metadata.is_rejected_before_execution()) =>
 +            {
-+                Some("rejected_before_execution")
++                Some(RetryReason::RejectedBeforeExecution)
 +            },
 +            Self::Rpc(status)
-+                if has_deadline
++                if has_deadline(udf_type)
 +                    && matches!(
 +                        status.code(),
 +                        tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
 +                    ) =>
 +            {
-+                Some("transport")
++                Some(RetryReason::Transport)
 +            },
-+            Self::Rpc(_) | Self::Internal(_) => None,
++            Self::Rpc(_) | Self::MidStream(_) | Self::TimedOut | Self::Internal(_) => None,
 +        }
 +    }
 +
 +    fn into_error(self, rpc: &'static str) -> anyhow::Error {
 +        match self {
 +            Self::NotSent(e) | Self::Internal(e) => e,
-+            Self::Rpc(status) => status_into_anyhow(status).context(rpc),
-+            Self::TimedOut => anyhow::anyhow!("funrun response timed out").context(rpc),
++            Self::Rpc(status) | Self::MidStream(status) => status_into_anyhow(status).context(rpc),
++            Self::TimedOut => anyhow::anyhow!(ErrorMetadata::overloaded(
++                "FunrunTimeout",
++                "funrun response timed out",
++            ))
++            .context(rpc),
 +        }
 +    }
 +}
 +
 +fn has_deadline(udf_type: UdfType) -> bool {
 +    matches!(udf_type, UdfType::Query | UdfType::Mutation)
-+}
-+
-+fn retry_backoff(attempt: u32) -> Duration {
-+    Duration::from_millis(50 * u64::from(attempt))
 +}
 +
 +impl<RT: Runtime> RemoteFunctionRunner<RT> {
@@ -469,7 +504,8 @@ index 000000000..b270ea552
 +        spawn_endpoint_refresher(&rt, host, port, tx, endpoints_tx);
 +        let callback_transport_url = std::env::var("CONVEX_FUNRUN_CALLBACK_URL")
 +            .ok()
-+            .filter(|v| !v.is_empty());
++            .filter(|v| !v.is_empty())
++            .map(|v| format!("{}{FUNRUN_CALLBACK_PREFIX}", v.trim_end_matches('/')));
 +        if let Some(url) = &callback_transport_url {
 +            tracing::info!("[funrun] action callbacks will use transport URL {url}");
 +        } else {
@@ -489,18 +525,13 @@ index 000000000..b270ea552
 +        })
 +    }
 +
-+    fn auth_header(&self) -> String {
-+        let unix_seconds = self.rt.unix_timestamp().as_secs();
-+        funrun_auth_header(&self.instance_secret, &self.instance_name, unix_seconds)
-+    }
-+
 +    fn authenticated_request<T>(&self, message: T) -> Result<tonic::Request<T>, AttemptFailure> {
-+        let mut request = tonic::Request::new(message);
-+        let header = self
-+            .auth_header()
++        let unix_seconds = self.rt.unix_timestamp().as_secs();
++        let header = funrun_auth_header(&self.instance_secret, &self.instance_name, unix_seconds)
 +            .parse()
 +            .context("invalid funrun auth header")
 +            .map_err(AttemptFailure::Internal)?;
++        let mut request = tonic::Request::new(message);
 +        request
 +            .metadata_mut()
 +            .insert(FUNRUN_AUTH_METADATA_KEY, header);
@@ -512,7 +543,7 @@ index 000000000..b270ea552
 +            .max_decoding_message_size(usize::MAX)
 +    }
 +
-+    async fn wait_for_endpoints(&self) -> Result<(), AttemptFailure> {
++    async fn wait_for_endpoints(&self) -> anyhow::Result<()> {
 +        let mut endpoints = self.endpoints_empty_since.clone();
 +        let Some(empty_since) = *endpoints.borrow_and_update() else {
 +            return Ok(());
@@ -520,15 +551,48 @@ index 000000000..b270ea552
 +        let remaining = FUNRUN_EMPTY_ENDPOINTS_FAIL_FAST.saturating_sub(empty_since.elapsed());
 +        match timeout(remaining, endpoints.wait_for(Option::is_none)).await {
 +            Ok(Ok(_)) => Ok(()),
-+            _ => Err(AttemptFailure::NotSent(anyhow::anyhow!(
-+                ErrorMetadata::rejected_before_execution(
-+                    "FunrunUnavailable",
-+                    format!(
-+                        "funrun DNS has no endpoints after {FUNRUN_EMPTY_ENDPOINTS_FAIL_FAST:?}; \
-+                         check the funrun Service"
-+                    ),
-+                )
++            _ => Err(anyhow::anyhow!(ErrorMetadata::rejected_before_execution(
++                "FunrunUnavailable",
++                format!(
++                    "funrun DNS has no endpoints after {FUNRUN_EMPTY_ENDPOINTS_FAIL_FAST:?}; \
++                     check the funrun Service"
++                ),
 +            ))),
++        }
++    }
++
++    async fn with_retries<T, F>(
++        &self,
++        udf_type: UdfType,
++        rpc: &'static str,
++        mut attempt: impl FnMut() -> F,
++    ) -> anyhow::Result<T>
++    where
++        F: Future<Output = Result<T, AttemptFailure>>,
++    {
++        let mut retries: u32 = 0;
++        let mut not_sent: u32 = 0;
++        loop {
++            let failure = match attempt().await {
++                Ok(value) => return Ok(value),
++                Err(failure) => failure,
++            };
++            let Some(reason) = failure.retry_reason(udf_type) else {
++                return Err(failure.into_error(rpc));
++            };
++            let backoff = match reason {
++                RetryReason::NotSent if not_sent < FUNRUN_MAX_NOT_SENT_RETRIES => {
++                    not_sent += 1;
++                    FUNRUN_RETRY_BACKOFF
++                },
++                _ if retries + 1 < FUNRUN_MAX_ATTEMPTS => {
++                    retries += 1;
++                    FUNRUN_RETRY_BACKOFF * retries
++                },
++                _ => return Err(failure.into_error(rpc)),
++            };
++            log_funrun_client_retry(reason);
++            self.rt.wait(backoff).await;
 +        }
 +    }
 +
@@ -537,11 +601,9 @@ index 000000000..b270ea552
 +        udf_type: UdfType,
 +        request: &pb::funrun::RunFunctionRequest,
 +        log_line_sender: &Option<mpsc::UnboundedSender<LogLine>>,
-+        parts_received: &mut bool,
 +    ) -> Result<pb::funrun::RunFunctionResult, AttemptFailure> {
-+        self.wait_for_endpoints().await?;
 +        let req = self.authenticated_request(request.clone())?;
-+        let call = self.stream_run_function(req, log_line_sender, parts_received);
++        let call = self.stream_run_function(req, log_line_sender);
 +        if has_deadline(udf_type) {
 +            timeout(FUNRUN_RESPONSE_TIMEOUT, call)
 +                .await
@@ -555,20 +617,23 @@ index 000000000..b270ea552
 +        &self,
 +        req: tonic::Request<pb::funrun::RunFunctionRequest>,
 +        log_line_sender: &Option<mpsc::UnboundedSender<LogLine>>,
-+        parts_received: &mut bool,
 +    ) -> Result<pb::funrun::RunFunctionResult, AttemptFailure> {
 +        let mut stream = timeout(FUNRUN_RESPONSE_TIMEOUT, self.client().run_function(req))
 +            .await
 +            .map_err(|_| AttemptFailure::TimedOut)?
-+            .map_err(AttemptFailure::from_status)?
++            .map_err(AttemptFailure::from_open_status)?
 +            .into_inner();
 +        let mut result = None;
-+        while let Some(part) = stream
-+            .message()
-+            .await
-+            .map_err(AttemptFailure::from_status)?
-+        {
-+            *parts_received = true;
++        let mut parts_received = false;
++        loop {
++            let part = match stream.message().await {
++                Ok(Some(part)) => part,
++                Ok(None) => break,
++                Err(_) if result.is_some() => break,
++                Err(status) if parts_received => return Err(AttemptFailure::MidStream(status)),
++                Err(status) => return Err(AttemptFailure::Rpc(status)),
++            };
++            parts_received = true;
 +            match part.part {
 +                Some(pb::funrun::run_function_response_part::Part::LogLine(log_line)) => {
 +                    let log_line = LogLine::try_from(log_line).map_err(AttemptFailure::Internal)?;
@@ -613,15 +678,14 @@ index 000000000..b270ea552
 +            .as_ref()
 +            .map(|m| m.path_and_args.path().component)
 +            .unwrap_or(common::components::ComponentId::Root);
-+        let auth_header = token_to_authorization_header(identity.clone().into())?;
++        let auth_header = match udf_type {
++            UdfType::Action => token_to_authorization_header(identity.clone().into())?,
++            _ => None,
++        };
 +        let callback_token = self
 +            .key_broker
 +            .issue_action_token_at(component, callback_token_issued_at(&identity));
-+        let existing_writes = existing_writes
-+            .updates
-+            .into_iter()
-+            .map(pb::common::PendingDocumentUpdate::try_from)
-+            .collect::<anyhow::Result<Vec<_>>>()?;
++        let existing_writes = writes_to_proto(existing_writes)?;
 +        let (path_and_args, journal) = match function_metadata {
 +            Some(FunctionMetadata {
 +                path_and_args,
@@ -640,20 +704,10 @@ index 000000000..b270ea552
 +            existing_writes,
 +            path_and_args,
 +            journal,
-+            default_system_env_vars: default_system_env_vars
-+                .into_iter()
-+                .map(|(name, value)| pb::funrun::EnvVar {
-+                    name: name.to_string(),
-+                    value: String::from(value),
-+                })
-+                .collect(),
-+            in_memory_index_last_modified: in_memory_index_last_modified
-+                .into_iter()
-+                .map(|(index_id, ts)| pb::funrun::IndexLastModified {
-+                    index_id: String::from(index_id),
-+                    last_modified_ts: ts.into(),
-+                })
-+                .collect(),
++            default_system_env_vars: env_vars_to_proto(default_system_env_vars),
++            in_memory_index_last_modified: index_last_modified_to_proto(
++                in_memory_index_last_modified,
++            ),
 +            context: Some(context.into()),
 +            backend_callback_url: Some(self.convex_origin.to_string()),
 +            callback_transport_url: self.callback_transport_url.clone(),
@@ -693,37 +747,17 @@ index 000000000..b270ea552
 +        let _pin = has_deadline(udf_type)
 +            .then(|| self.snapshot_pins.pin(ts))
 +            .flatten();
-+        let mut attempt: u32 = 1;
-+        let mut not_sent: u32 = 0;
-+        let result = loop {
-+            let mut parts_received = false;
-+            let failure = match self
-+                .run_function_attempt(udf_type, &request, &log_line_sender, &mut parts_received)
-+                .await
-+            {
-+                Ok(result) => break result,
-+                Err(failure) => failure,
-+            };
-+            match failure.retry_reason(udf_type) {
-+                Some(reason @ "not_sent") if not_sent < FUNRUN_MAX_NOT_SENT_RETRIES => {
-+                    log_funrun_client_retry(reason);
-+                    self.rt.wait(retry_backoff(1)).await;
-+                    not_sent += 1;
-+                },
-+                Some(reason) if attempt < FUNRUN_MAX_ATTEMPTS && !parts_received => {
-+                    log_funrun_client_retry(reason);
-+                    self.rt.wait(retry_backoff(attempt)).await;
-+                    attempt += 1;
-+                },
-+                _ => return Err(failure.into_error("funrun RunFunction failed")),
-+            }
-+        };
++        self.wait_for_endpoints().await?;
 +        let pb::funrun::RunFunctionResult {
 +            outcome,
 +            final_transaction,
 +            usage_stats,
 +            http_route_unmatched: _,
-+        } = result;
++        } = self
++            .with_retries(udf_type, "funrun RunFunction failed", || {
++                self.run_function_attempt(udf_type, &request, &log_line_sender)
++            })
++            .await?;
 +        let outcome = FunctionOutcome::from_proto(
 +            outcome.context("funrun response missing outcome")?,
 +            path_and_args,
@@ -750,55 +784,14 @@ index 000000000..b270ea552
 +        ),
 +        AttemptFailure,
 +    > {
-+        self.wait_for_endpoints().await?;
 +        let req = self.authenticated_request(request)?;
 +        let mut stream = timeout(FUNRUN_RESPONSE_TIMEOUT, self.client().run_http_action(req))
 +            .await
 +            .map_err(|_| AttemptFailure::TimedOut)?
-+            .map_err(AttemptFailure::from_status)?
++            .map_err(AttemptFailure::from_open_status)?
 +            .into_inner();
-+        let first = stream
-+            .message()
-+            .await
-+            .map_err(AttemptFailure::from_status)?;
++        let first = stream.message().await.map_err(AttemptFailure::Rpc)?;
 +        Ok((stream, first))
-+    }
-+
-+    async fn open_http_action(
-+        &self,
-+        mut request: pb::funrun::RunHttpActionRequest,
-+    ) -> anyhow::Result<(
-+        tonic::Streaming<pb::funrun::HttpActionResponsePart>,
-+        Option<pb::funrun::HttpActionResponsePart>,
-+    )> {
-+        let mut attempt: u32 = 1;
-+        let mut not_sent: u32 = 0;
-+        loop {
-+            let last_attempt =
-+                attempt >= FUNRUN_MAX_ATTEMPTS && not_sent >= FUNRUN_MAX_NOT_SENT_RETRIES;
-+            let message = if last_attempt {
-+                std::mem::take(&mut request)
-+            } else {
-+                request.clone()
-+            };
-+            let failure = match self.http_action_attempt(message).await {
-+                Ok(opened) => return Ok(opened),
-+                Err(failure) => failure,
-+            };
-+            match failure.retry_reason(UdfType::HttpAction) {
-+                Some(reason @ "not_sent") if not_sent < FUNRUN_MAX_NOT_SENT_RETRIES => {
-+                    log_funrun_client_retry(reason);
-+                    self.rt.wait(retry_backoff(1)).await;
-+                    not_sent += 1;
-+                },
-+                Some(reason) if attempt < FUNRUN_MAX_ATTEMPTS => {
-+                    log_funrun_client_retry(reason);
-+                    self.rt.wait(retry_backoff(attempt)).await;
-+                    attempt += 1;
-+                },
-+                _ => return Err(failure.into_error("funrun RunHttpAction failed")),
-+            }
-+        }
 +    }
 +
 +    async fn run_http_action_remote(
@@ -834,9 +827,7 @@ index 000000000..b270ea552
 +        let http_request_head = request_head.clone().into();
 +        let http_body = http_request.body;
 +        let dispatch = async move {
-+            self.wait_for_endpoints()
-+                .await
-+                .map_err(|failure| failure.into_error("funrun RunHttpAction failed"))?;
++            self.wait_for_endpoints().await?;
 +            let http_request_body = match http_body {
 +                Some(mut body) => {
 +                    let mut buf = Vec::new();
@@ -847,30 +838,15 @@ index 000000000..b270ea552
 +                },
 +                None => None,
 +            };
-+            let existing_writes = existing_writes
-+                .updates
-+                .into_iter()
-+                .map(pb::common::PendingDocumentUpdate::try_from)
-+                .collect::<anyhow::Result<Vec<_>>>()?;
 +            let request = pb::funrun::RunHttpActionRequest {
 +                instance_name: self.instance_name.clone(),
 +                identity: Some(identity.try_into()?),
 +                ts: Some(ts.into()),
-+                existing_writes,
-+                default_system_env_vars: default_system_env_vars
-+                    .into_iter()
-+                    .map(|(name, value)| pb::funrun::EnvVar {
-+                        name: name.to_string(),
-+                        value: String::from(value),
-+                    })
-+                    .collect(),
-+                in_memory_index_last_modified: in_memory_index_last_modified
-+                    .into_iter()
-+                    .map(|(index_id, ts)| pb::funrun::IndexLastModified {
-+                        index_id: String::from(index_id),
-+                        last_modified_ts: ts.into(),
-+                    })
-+                    .collect(),
++                existing_writes: writes_to_proto(existing_writes)?,
++                default_system_env_vars: env_vars_to_proto(default_system_env_vars),
++                in_memory_index_last_modified: index_last_modified_to_proto(
++                    in_memory_index_last_modified,
++                ),
 +                context: Some(context.into()),
 +                backend_callback_url: Some(self.convex_origin.to_string()),
 +                callback_transport_url: self.callback_transport_url.clone(),
@@ -881,7 +857,10 @@ index 000000000..b270ea552
 +                http_request_head: Some(http_request_head),
 +                http_request_body,
 +            };
-+            self.open_http_action(request).await
++            self.with_retries(UdfType::HttpAction, "funrun RunHttpAction failed", || {
++                self.http_action_attempt(request.clone())
++            })
++            .await
 +        }
 +        .fuse();
 +        futures::pin_mut!(dispatch);
@@ -892,34 +871,27 @@ index 000000000..b270ea552
 +            opened = dispatch => opened?,
 +        };
 +        let mut result: Option<pb::funrun::RunFunctionResult> = None;
-+        if let Some(part) = first {
++        let mut next = first;
++        while let Some(part) = next {
 +            forward_http_action_part(
 +                part,
 +                &mut result,
 +                &log_line_sender,
 +                &mut http_response_streamer,
 +            )?;
-+            loop {
-+                let message = stream.message().fuse();
-+                futures::pin_mut!(message);
-+                let part = select_biased! {
-+                    _ = http_response_streamer.sender.closed().fuse() => {
-+                        anyhow::bail!(ErrorMetadata::client_disconnect());
-+                    },
-+                    part = message => part
++            let message = stream.message().fuse();
++            futures::pin_mut!(message);
++            next = select_biased! {
++                _ = http_response_streamer.sender.closed().fuse() => {
++                    anyhow::bail!(ErrorMetadata::client_disconnect());
++                },
++                part = message => match part {
++                    Err(_) if result.is_some() => None,
++                    part => part
 +                        .map_err(status_into_anyhow)
 +                        .context("funrun RunHttpAction stream error")?,
-+                };
-+                let Some(part) = part else {
-+                    break;
-+                };
-+                forward_http_action_part(
-+                    part,
-+                    &mut result,
-+                    &log_line_sender,
-+                    &mut http_response_streamer,
-+                )?;
-+            }
++                },
++            };
 +        }
 +        let pb::funrun::RunFunctionResult {
 +            outcome,
@@ -1155,6 +1127,7 @@ index 000000000..b270ea552
 +
 +    use super::{
 +        AttemptFailure,
++        RetryReason,
 +        UdfType,
 +    };
 +
@@ -1165,7 +1138,7 @@ index 000000000..b270ea552
 +        UdfType::HttpAction,
 +    ];
 +
-+    fn reasons(failure: &AttemptFailure) -> Vec<Option<&'static str>> {
++    fn reasons(failure: &AttemptFailure) -> Vec<Option<RetryReason>> {
 +        ALL.iter().map(|t| failure.retry_reason(*t)).collect()
 +    }
 +
@@ -1176,9 +1149,9 @@ index 000000000..b270ea552
 +            .run_function(pb::funrun::RunFunctionRequest::default())
 +            .await
 +            .unwrap_err();
-+        let failure = AttemptFailure::from_status(status);
++        let failure = AttemptFailure::from_open_status(status);
 +        assert!(matches!(failure, AttemptFailure::NotSent(_)));
-+        assert_eq!(reasons(&failure), vec![Some("not_sent"); 4]);
++        assert_eq!(reasons(&failure), vec![Some(RetryReason::NotSent); 4]);
 +        let error = failure.into_error("funrun RunFunction failed");
 +        assert!(error
 +            .downcast_ref::<ErrorMetadata>()
@@ -1187,31 +1160,39 @@ index 000000000..b270ea552
 +
 +    #[test]
 +    fn mid_flight_failures_keep_at_most_once_for_actions() {
-+        let transport = AttemptFailure::from_status(tonic::Status::unavailable("reset"));
-+        let deadline = Some("transport");
++        let transport = AttemptFailure::from_open_status(tonic::Status::unavailable("reset"));
++        let deadline = Some(RetryReason::Transport);
 +        assert_eq!(reasons(&transport), vec![deadline, deadline, None, None]);
-+        let rejected = AttemptFailure::from_status(tonic::Status::from_anyhow(
++        let rejected = AttemptFailure::from_open_status(tonic::Status::from_anyhow(
 +            ErrorMetadata::rejected_before_execution("ExpiredInQueue", "queue full").into(),
 +        ));
 +        assert_eq!(
 +            reasons(&rejected),
-+            vec![Some("rejected_before_execution"); 4]
++            vec![Some(RetryReason::RejectedBeforeExecution); 4]
 +        );
-+        let internal = AttemptFailure::from_status(tonic::Status::internal("boom"));
++        let internal = AttemptFailure::from_open_status(tonic::Status::internal("boom"));
 +        assert_eq!(reasons(&internal), vec![None; 4]);
-+        let timeout = Some("timeout");
++        let unauthenticated =
++            AttemptFailure::from_open_status(tonic::Status::unauthenticated("denied"));
 +        assert_eq!(
-+            reasons(&AttemptFailure::TimedOut),
-+            vec![timeout, timeout, None, None]
++            reasons(&unauthenticated),
++            vec![Some(RetryReason::NotSent); 4]
 +        );
++        let undecodable = AttemptFailure::from_open_status(tonic::Status::with_details(
++            tonic::Code::Unauthenticated,
++            "denied",
++            vec![0xff, 0xff, 0xff].into(),
++        ));
++        assert!(matches!(undecodable, AttemptFailure::Rpc(_)));
++        assert_eq!(reasons(&undecodable), vec![None; 4]);
 +    }
 +}
 diff --git a/crates/function_runner/src/remote/proto.rs b/crates/function_runner/src/remote/proto.rs
 new file mode 100644
-index 000000000..34a5cbdde
+index 000000000..73613dfbf
 --- /dev/null
 +++ b/crates/function_runner/src/remote/proto.rs
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,408 @@
 +use std::{
 +    collections::BTreeMap,
 +    str::FromStr,
@@ -1222,7 +1203,10 @@ index 000000000..34a5cbdde
 +    bootstrap_model::index::database_index::IndexedFields,
 +    interval::IntervalSet,
 +    query::FilterValue,
-+    types::TabletIndexName,
++    types::{
++        IndexId,
++        TabletIndexName,
++    },
 +};
 +use database::{
 +    reads::{
@@ -1231,6 +1215,10 @@ index 000000000..34a5cbdde
 +    },
 +    ReadSet,
 +    UploadedFileUpload,
++};
++use model::environment_variables::types::{
++    EnvVarName,
++    EnvVarValue,
 +};
 +use search::{
 +    query::{
@@ -1266,7 +1254,9 @@ index 000000000..34a5cbdde
 +        let indexed = index_reads
 +            .map(|(index_name, index_reads)| {
 +                let IndexReads {
-+                    fields, intervals, ..
++                    fields,
++                    intervals,
++                    stack_traces: _,
 +                } = index_reads;
 +                pb::funrun::IndexedReads {
 +                    index_name: index_name.to_string(),
@@ -1353,6 +1343,40 @@ index 000000000..34a5cbdde
 +    }
 +}
 +
++pub(super) fn writes_to_proto(
++    writes: FunctionWrites,
++) -> anyhow::Result<Vec<pb::common::PendingDocumentUpdate>> {
++    writes
++        .updates
++        .into_iter()
++        .map(pb::common::PendingDocumentUpdate::try_from)
++        .collect()
++}
++
++pub(super) fn env_vars_to_proto(
++    env_vars: BTreeMap<EnvVarName, EnvVarValue>,
++) -> Vec<pb::funrun::EnvVar> {
++    env_vars
++        .into_iter()
++        .map(|(name, value)| pb::funrun::EnvVar {
++            name: name.to_string(),
++            value: String::from(value),
++        })
++        .collect()
++}
++
++pub(super) fn index_last_modified_to_proto(
++    last_modified: BTreeMap<IndexId, Timestamp>,
++) -> Vec<pb::funrun::IndexLastModified> {
++    last_modified
++        .into_iter()
++        .map(|(index_id, ts)| pb::funrun::IndexLastModified {
++            index_id: String::from(index_id),
++            last_modified_ts: ts.into(),
++        })
++        .collect()
++}
++
 +fn read_size_to_proto(size: TransactionReadSize) -> pb::funrun::ReadSize {
 +    pb::funrun::ReadSize {
 +        total_document_size: size.total_document_size as u64,
@@ -1379,11 +1403,7 @@ index 000000000..34a5cbdde
 +            uploaded_files,
 +        }: FunctionFinalTransaction,
 +    ) -> anyhow::Result<Self> {
-+        let writes = writes
-+            .updates
-+            .into_iter()
-+            .map(pb::common::PendingDocumentUpdate::try_from)
-+            .collect::<anyhow::Result<Vec<_>>>()?;
++        let writes = writes_to_proto(writes)?;
 +        let rows_read_by_tablet = rows_read_by_tablet
 +            .into_iter()
 +            .map(|(tablet_id, rows_read)| pb::funrun::RowsReadByTablet {
@@ -1565,7 +1585,7 @@ index 000000000..34a5cbdde
 +        let reads = SearchQueryReads::new(
 +            vec![
 +                TextQueryTermRead::new(field.clone(), TextQueryTerm::Exact("hello".to_string())),
-+                TextQueryTermRead::new(field.clone(), TextQueryTerm::Prefix("wor".to_string())),
++                TextQueryTermRead::new(field, TextQueryTerm::Prefix("wor".to_string())),
 +            ]
 +            .into(),
 +            vec![FilterConditionRead::Must(
@@ -1583,12 +1603,15 @@ index 000000000..34a5cbdde
 +}
 diff --git a/crates/function_runner/src/remote/snapshot_rpc.rs b/crates/function_runner/src/remote/snapshot_rpc.rs
 new file mode 100644
-index 000000000..f39f28a6f
+index 000000000..4fd087eba
 --- /dev/null
 +++ b/crates/function_runner/src/remote/snapshot_rpc.rs
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,488 @@
 +use std::{
-+    collections::BTreeMap,
++    collections::{
++        btree_map::Entry,
++        BTreeMap,
++    },
 +    str::FromStr,
 +    sync::{
 +        Arc,
@@ -1686,8 +1709,14 @@ index 000000000..f39f28a6f
 +            .map(|(_, count)| *count += 1)
 +            .is_some();
 +        if !retained {
-+            let snapshot = (self.snapshot_at)(ts).ok()?;
-+            self.pinned.lock().entry(*ts).or_insert((snapshot, 0)).1 += 1;
++            let snapshot = (self.snapshot_at)(ts);
++            match (self.pinned.lock().entry(*ts), snapshot) {
++                (Entry::Occupied(mut entry), _) => entry.get_mut().1 += 1,
++                (Entry::Vacant(entry), Ok(snapshot)) => {
++                    entry.insert((snapshot, 1));
++                },
++                (Entry::Vacant(_), Err(_)) => return None,
++            }
 +        }
 +        Some(SnapshotPin {
 +            pins: self.clone(),
@@ -2080,10 +2109,10 @@ index 036e436b9..f9de3dd4a 100644
      storage: S,
 diff --git a/crates/function_runner/src/server/shared_isolate.rs b/crates/function_runner/src/server/shared_isolate.rs
 new file mode 100644
-index 000000000..edbc5cf2f
+index 000000000..3fefd5eda
 --- /dev/null
 +++ b/crates/function_runner/src/server/shared_isolate.rs
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,28 @@
 +use std::time::Duration;
 +
 +use common::knobs::FUNRUN_ISOLATE_ACTIVE_THREADS;
@@ -2111,22 +2140,6 @@ index 000000000..edbc5cf2f
 +        rt.clone(),
 +        IsolateConfig::new("funrun", concurrency_limiter),
 +    )
-+}
-+
-+impl<RT: Runtime, S: StorageForDeployment<RT>> FunctionRunnerCore<RT, S> {
-+    pub fn new_with_isolate_client(rt: RT, storage: S, isolate_client: IsolateClient<RT>) -> Self {
-+        let index_cache = InMemoryIndexCache::new(rt.clone());
-+        let module_cache = ModuleCache::new(rt.clone());
-+        let code_cache = CodeCache::new();
-+        Self {
-+            rt,
-+            storage,
-+            index_cache,
-+            module_cache,
-+            code_cache,
-+            isolate_client,
-+        }
-+    }
 +}
 diff --git a/crates/isolate/src/client.rs b/crates/isolate/src/client.rs
 index 107a7e8da..6d30684c2 100644
@@ -2177,22 +2190,16 @@ index 107a7e8da..6d30684c2 100644
          if self.worker_senders.len() < self.max_workers {
 diff --git a/crates/isolate/src/client/preload.rs b/crates/isolate/src/client/preload.rs
 new file mode 100644
-index 000000000..0df2c129a
+index 000000000..29b10dee8
 --- /dev/null
 +++ b/crates/isolate/src/client/preload.rs
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,30 @@
 +use std::sync::LazyLock;
 +
 +use super::*;
 +
 +static ISOLATE_PRELOAD_WORKERS: LazyLock<usize> =
 +    LazyLock::new(|| cmd_util::env::env_config("ISOLATE_PRELOAD_WORKERS", 0));
-+
-+impl<RT: Runtime> IsolateClient<RT> {
-+    pub fn scheduler_alive(&self) -> bool {
-+        !self.internal_sender.is_closed()
-+    }
-+}
 +
 +impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
 +    pub(super) fn preload_workers(&mut self) {
@@ -2204,17 +2211,16 @@ index 000000000..0df2c129a
 +            let handle = self.rt.spawn_thread("isolate", move || {
 +                new_worker.service_requests(work_receiver, heap_stats_)
 +            });
++            let worker_id = self.worker_senders.len();
 +            self.worker_senders.push(work_sender);
 +            self.handles
 +                .lock()
 +                .push(IsolateWorkerHandle { handle, heap_stats });
 +            tracing::info!(
-+                "Created {} isolate worker {}",
-+                self.worker.config().name,
-+                self.worker_senders.len() - 1
++                "Created {} isolate worker {worker_id}",
++                self.worker.config().name
 +            );
-+            self.preloaded_workers
-+                .push_back(self.worker_senders.len() - 1);
++            self.preloaded_workers.push_back(worker_id);
 +        }
 +    }
 +}
@@ -2240,10 +2246,10 @@ index 81b2fd339..b4e1cf61e 100644
              .expect("Failed to compute seconds since epoch?");
 diff --git a/crates/keybroker/src/funrun_auth.rs b/crates/keybroker/src/funrun_auth.rs
 new file mode 100644
-index 000000000..96936ce89
+index 000000000..e993dd196
 --- /dev/null
 +++ b/crates/keybroker/src/funrun_auth.rs
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,153 @@
 +use aws_lc_rs::hmac;
 +
 +use crate::DeploymentSecret;
@@ -2295,15 +2301,12 @@ index 000000000..96936ce89
 +        return false;
 +    };
 +    let current = window_for(unix_seconds);
-+    let expected_current = funrun_auth_token_for_window(secret, instance_name, current);
-+    let expected_prev =
-+        funrun_auth_token_for_window(secret, instance_name, current.wrapping_sub(1));
-+    let expected_next =
-+        funrun_auth_token_for_window(secret, instance_name, current.wrapping_add(1));
-+    let m_current = constant_time_eq(token.as_bytes(), expected_current.as_bytes());
-+    let m_prev = constant_time_eq(token.as_bytes(), expected_prev.as_bytes());
-+    let m_next = constant_time_eq(token.as_bytes(), expected_next.as_bytes());
-+    m_current | m_prev | m_next
++    [current, current.wrapping_sub(1), current.wrapping_add(1)]
++        .into_iter()
++        .fold(false, |matched, window| {
++            let expected = funrun_auth_token_for_window(secret, instance_name, window);
++            matched | constant_time_eq(token.as_bytes(), expected.as_bytes())
++        })
 +}
 +
 +fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

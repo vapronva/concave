@@ -1,9 +1,9 @@
 diff --git a/crates/funrun_server/Cargo.toml b/crates/funrun_server/Cargo.toml
 new file mode 100644
-index 000000000..8a332f755
+index 000000000..597641400
 --- /dev/null
 +++ b/crates/funrun_server/Cargo.toml
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,53 @@
 +[package]
 +name = "funrun_server"
 +version = "0.1.0"
@@ -32,7 +32,6 @@ index 000000000..8a332f755
 +futures = { workspace = true }
 +http = { workspace = true }
 +indexing = { workspace = true }
-+isolate = { workspace = true }
 +keybroker = { workspace = true }
 +model = { workspace = true }
 +metrics = { workspace = true }
@@ -60,10 +59,10 @@ index 000000000..8a332f755
 +workspace = true
 diff --git a/crates/funrun_server/src/callbacks.rs b/crates/funrun_server/src/callbacks.rs
 new file mode 100644
-index 000000000..d8eb4e033
+index 000000000..3bed219d5
 --- /dev/null
 +++ b/crates/funrun_server/src/callbacks.rs
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,659 @@
 +use anyhow::Context;
 +use async_trait::async_trait;
 +use common::{
@@ -164,18 +163,17 @@ index 000000000..d8eb4e033
 +        if let Some(user_agent) = &context.request_metadata.user_agent {
 +            req = req.header("Convex-Request-Client-User-Agent", user_agent.as_str());
 +        }
-+        if *identity == self.request_identity
-+            && let Identity::Unknown(Some(error)) = identity
-+        {
++        if *identity != self.request_identity {
++            return req;
++        }
++        if let Identity::Unknown(Some(error)) = identity {
 +            let encoded = serde_json::json!([error.short_msg.as_ref(), error.msg.as_ref()]);
 +            req = req.header(
 +                CONVEX_DEFERRED_AUTH_ERROR_HEADER,
 +                base64::encode(encoded.to_string()),
 +            );
 +        }
-+        if *identity == self.request_identity
-+            && let Some(auth) = &self.auth_header
-+        {
++        if let Some(auth) = &self.auth_header {
 +            req = req.header(http::header::AUTHORIZATION, auth);
 +        }
 +        req
@@ -214,11 +212,10 @@ index 000000000..d8eb4e033
 +        args: SerializedArgs,
 +        context: &ExecutionContext,
 +    ) -> anyhow::Result<FunctionResult> {
-+        let args_raw: Box<RawValue> = RawValue::from_string(args.get().to_owned())?;
 +        let body = RunFunctionBody {
 +            path: function_path.udf_path.to_string(),
 +            component_path: function_path.component.to_string(),
-+            args: args_raw,
++            args: wire_args(&args)?,
 +        };
 +        let response = self
 +            .request(path, &identity, context)
@@ -267,6 +264,13 @@ index 000000000..d8eb4e033
 +    let path = response.url().path().to_owned();
 +    let text = response.text().await.unwrap_or_default();
 +    Err(callback_status_error(&path, status, text))
++}
++
++fn wire_args(args: &SerializedArgs) -> anyhow::Result<Box<RawValue>> {
++    match serde_json::from_str::<[&RawValue; 1]>(args.get()) {
++        Ok([only]) if only.get().starts_with('{') => Ok(only.to_owned()),
++        _ => Ok(RawValue::from_string(args.get().to_owned())?),
++    }
 +}
 +
 +fn build_js_error(message: String, data: Option<JsonValue>) -> common::errors::JsError {
@@ -461,11 +465,10 @@ index 000000000..d8eb4e033
 +        scheduled_ts: UnixTimestamp,
 +        context: ExecutionContext,
 +    ) -> anyhow::Result<DeveloperDocumentId> {
-+        let udf_args: Box<RawValue> = RawValue::from_string(udf_args.get().to_owned())?;
 +        let body = ScheduleJobBody {
 +            udf_path: scheduled_path.udf_path.to_string(),
 +            component_path: scheduled_path.component.to_string(),
-+            udf_args,
++            udf_args: wire_args(&udf_args)?,
 +            scheduled_ts: scheduled_ts.as_secs_f64(),
 +        };
 +        let response = self
@@ -721,12 +724,13 @@ index 000000000..d8eb4e033
 +}
 diff --git a/crates/funrun_server/src/config.rs b/crates/funrun_server/src/config.rs
 new file mode 100644
-index 000000000..831de8d2d
+index 000000000..849df9c06
 --- /dev/null
 +++ b/crates/funrun_server/src/config.rs
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,81 @@
 +use std::{
 +    net::SocketAddr,
++    str::FromStr,
 +    time::Duration,
 +};
 +
@@ -762,15 +766,12 @@ index 000000000..831de8d2d
 +
 +impl FunrunConfig {
 +    pub fn from_env() -> anyhow::Result<Self> {
-+        let listen = std::env::var("FUNRUN_LISTEN")
-+            .unwrap_or_else(|_| "0.0.0.0:8090".to_string())
-+            .parse()
-+            .context("Invalid FUNRUN_LISTEN")?;
-+        let health_listen = std::env::var("FUNRUN_HEALTH_LISTEN")
-+            .unwrap_or_else(|_| "0.0.0.0:8091".to_string())
-+            .parse()
-+            .context("Invalid FUNRUN_HEALTH_LISTEN")?;
-+        let drain_delay = duration_secs_from_env("CONVEX_FUNRUN_DRAIN_DELAY_SECS", 8)?;
++        let listen = env_or("FUNRUN_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8090)))?;
++        let health_listen = env_or(
++            "FUNRUN_HEALTH_LISTEN",
++            SocketAddr::from(([0, 0, 0, 0], 8091)),
++        )?;
++        let drain_delay = Duration::from_secs(env_or("CONVEX_FUNRUN_DRAIN_DELAY_SECS", 8)?);
 +        let require_ssl = std::env::var_os("DO_NOT_REQUIRE_SSL").is_none();
 +        let mode = match std::env::var("FUNRUN_MODE") {
 +            Ok(mode) if !mode.is_empty() => mode.parse().with_context(|| {
@@ -799,16 +800,14 @@ index 000000000..831de8d2d
 +    }
 +}
 +
-+fn duration_secs_from_env(key: &str, default_secs: u64) -> anyhow::Result<Duration> {
-+    Ok(std::env::var(key)
-+        .ok()
-+        .map(|v| {
-+            v.parse::<u64>()
-+                .map(Duration::from_secs)
-+                .with_context(|| format!("Invalid {key}"))
-+        })
-+        .transpose()?
-+        .unwrap_or(Duration::from_secs(default_secs)))
++fn env_or<T: FromStr>(key: &str, default: T) -> anyhow::Result<T>
++where
++    T::Err: std::error::Error + Send + Sync + 'static,
++{
++    let Ok(value) = std::env::var(key) else {
++        return Ok(default);
++    };
++    value.parse().with_context(|| format!("Invalid {key}"))
 +}
 diff --git a/crates/funrun_server/src/leader_snapshot.rs b/crates/funrun_server/src/leader_snapshot.rs
 new file mode 100644
@@ -938,10 +937,10 @@ index 000000000..7875397d2
 +}
 diff --git a/crates/funrun_server/src/main.rs b/crates/funrun_server/src/main.rs
 new file mode 100644
-index 000000000..24036b81e
+index 000000000..227676d08
 --- /dev/null
 +++ b/crates/funrun_server/src/main.rs
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,285 @@
 +#![recursion_limit = "256"]
 +
 +use std::sync::{
@@ -1006,7 +1005,8 @@ index 000000000..24036b81e
 +    let mut builder = tonic::transport::Server::builder()
 +        .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
 +        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
-+        .http2_max_local_error_reset_streams(None);
++        .http2_max_local_error_reset_streams(None)
++        .http2_max_pending_accept_reset_streams(Some(usize::MAX));
 +    let shutting_down = Arc::new(AtomicBool::new(false));
 +    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 +    {
@@ -1046,8 +1046,13 @@ index 000000000..24036b81e
 +            .await
 +            .context("convex-funrun gRPC server exited")
 +    };
-+    let health = serve_health(config.health_listen, registry, shutdown_rx, shutting_down);
-+    tokio::try_join!(grpc, health)?;
++    let health = tokio::spawn(serve_health(
++        config.health_listen,
++        registry,
++        shutdown_rx,
++        shutting_down,
++    ));
++    tokio::try_join!(grpc, async { health.await? })?;
 +    Ok(())
 +}
 +
@@ -1057,20 +1062,10 @@ index 000000000..24036b81e
 +    shutting_down: Arc<AtomicBool>,
 +}
 +
-+async fn liveness(State(state): State<HealthState>) -> impl IntoResponse {
-+    if !state.registry.healthy() {
-+        return (
-+            StatusCode::SERVICE_UNAVAILABLE,
-+            "funrun worker has exited; pod must restart",
-+        );
-+    }
-+    (StatusCode::OK, "ok")
-+}
-+
 +async fn readiness(State(state): State<HealthState>) -> impl IntoResponse {
 +    let report = state.registry.health_report();
 +    let draining = state.shutting_down.load(Ordering::Acquire);
-+    let status = if draining || !report.healthy || !report.instance.ready {
++    let status = if draining || !report.instance.ready {
 +        StatusCode::SERVICE_UNAVAILABLE
 +    } else {
 +        StatusCode::OK
@@ -1091,7 +1086,7 @@ index 000000000..24036b81e
 +    shutting_down: Arc<AtomicBool>,
 +) -> anyhow::Result<()> {
 +    let app = Router::new()
-+        .route("/healthz", get(liveness))
++        .route("/healthz", get(|| async { "ok" }))
 +        .route("/readyz", get(readiness))
 +        .route("/metrics", get(metrics))
 +        .with_state(HealthState {
@@ -1125,10 +1120,12 @@ index 000000000..24036b81e
 +    let token = tokio::fs::read_to_string(format!("{SERVICE_ACCOUNT_DIR}/token"))
 +        .await
 +        .context("reading the serviceaccount token")?;
-+    let body = format!(
-+        "{{\"metadata\":{{\"annotations\":{{\"controller.kubernetes.io/pod-deletion-cost\":\"\
-+         {cost}\"}}}}}}"
-+    );
++    let body = serde_json::json!({
++        "metadata": {
++            "annotations": {"controller.kubernetes.io/pod-deletion-cost": cost.to_string()}
++        }
++    })
++    .to_string();
 +    let response = client
 +        .patch(url)
 +        .bearer_auth(token.trim())
@@ -1177,7 +1174,7 @@ index 000000000..24036b81e
 +        };
 +        tracing::info!("[convex-funrun] pod-deletion-cost updater active for {namespace}/{pod}");
 +        let mut last: Option<i64> = None;
-+        let mut failures: u32 = 0;
++        let mut warned = false;
 +        loop {
 +            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
 +            let (busy, total) = registry.isolate_workers();
@@ -1188,18 +1185,19 @@ index 000000000..24036b81e
 +            match patch_pod_deletion_cost(&client, &url, cost).await {
 +                Ok(()) => {
 +                    last = Some(cost);
-+                    failures = 0;
++                    warned = false;
 +                    tracing::debug!(
 +                        "[convex-funrun] pod-deletion-cost={cost} (isolates {busy}/{total})"
 +                    );
 +                },
 +                Err(e) => {
-+                    failures += 1;
-+                    if failures == 1 {
-+                        tracing::warn!("[convex-funrun] pod-deletion-cost patch failed: {e:#}");
-+                    } else {
++                    last = None;
++                    if warned {
 +                        tracing::debug!("[convex-funrun] pod-deletion-cost patch failed: {e:#}");
++                    } else {
++                        tracing::warn!("[convex-funrun] pod-deletion-cost patch failed: {e:#}");
 +                    }
++                    warned = true;
 +                },
 +            }
 +        }
@@ -1308,10 +1306,10 @@ index 000000000..c54c549d4
 +}
 diff --git a/crates/funrun_server/src/service.rs b/crates/funrun_server/src/service.rs
 new file mode 100644
-index 000000000..2f21c20e5
+index 000000000..81ce690ea
 --- /dev/null
 +++ b/crates/funrun_server/src/service.rs
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,609 @@
 +use std::{
 +    collections::BTreeMap,
 +    pin::Pin,
@@ -1397,10 +1395,7 @@ index 000000000..2f21c20e5
 +    callbacks::HttpActionCallbacks,
 +    config::FunrunInstanceConfig,
 +    metrics::log_rejected_before_execution,
-+    snapshot::{
-+        InstanceState,
-+        SnapshotInputs,
-+    },
++    snapshot::InstanceState,
 +};
 +
 +const RESPONSE_STREAM_BUFFER: usize = 256;
@@ -1438,19 +1433,20 @@ index 000000000..2f21c20e5
 +    context: ExecutionContext,
 +    backend_url: ConvexOrigin,
 +    action_callbacks: Arc<HttpActionCallbacks>,
-+    deployment: DeploymentMetadata,
 +}
 +
 +impl CommonRunInputs {
-+    fn into_run_request_args<RT: Runtime>(
++    async fn into_run_request_args<RT: Runtime>(
 +        self,
 +        instance: &InstanceState<RT>,
-+        snapshot: SnapshotInputs,
 +        fetch_client: Arc<dyn common::http::fetch::FetchClient>,
 +        udf_type: UdfType,
-+        log_line_sender: mpsc::UnboundedSender<LogLine>,
-+    ) -> RunRequestArgs {
-+        RunRequestArgs {
++    ) -> anyhow::Result<(RunRequestArgs, mpsc::UnboundedReceiver<LogLine>)> {
++        let snapshot = instance
++            .snapshot_inputs(self.ts, udf_type, &self.action_callbacks)
++            .await?;
++        let (log_line_sender, log_line_receiver) = mpsc::unbounded_channel();
++        let args = RunRequestArgs {
 +            key_broker: instance.key_broker.clone(),
 +            index_reader: snapshot.index_reader,
 +            convex_origin: self.backend_url,
@@ -1468,8 +1464,13 @@ index 000000000..2f21c20e5
 +            in_memory_index_last_modified: self.in_memory_index_last_modified,
 +            context: self.context,
 +            subfunctions_in_same_isolate: *common::knobs::SUBFUNCTIONS_IN_SAME_ISOLATE,
-+            deployment: self.deployment,
-+        }
++            deployment: DeploymentMetadata {
++                name: instance.instance_name.clone(),
++                region: None,
++                class: DeploymentClass::S16,
++            },
++        };
++        Ok((args, log_line_receiver))
 +    }
 +}
 +
@@ -1501,7 +1502,6 @@ index 000000000..2f21c20e5
 +    }
 +
 +    fn decode_common_run_inputs(
-+        instance: &Arc<InstanceState<RT>>,
 +        callback_client: reqwest::Client,
 +        identity: Option<pb::convex_identity::UncheckedIdentity>,
 +        ts: Option<pb::common::RepeatableTimestamp>,
@@ -1559,11 +1559,6 @@ index 000000000..2f21c20e5
 +            context: context.clone(),
 +            action_name,
 +        });
-+        let deployment = DeploymentMetadata {
-+            name: instance.instance_name.clone(),
-+            region: None,
-+            class: DeploymentClass::S16,
-+        };
 +        Ok(CommonRunInputs {
 +            identity,
 +            ts,
@@ -1573,7 +1568,6 @@ index 000000000..2f21c20e5
 +            context,
 +            backend_url,
 +            action_callbacks,
-+            deployment,
 +        })
 +    }
 +
@@ -1615,7 +1609,6 @@ index 000000000..2f21c20e5
 +            .as_ref()
 +            .map(|m| m.path_and_args.path().udf_path.to_string());
 +        let common = Self::decode_common_run_inputs(
-+            &instance,
 +            callback_client,
 +            identity,
 +            ts,
@@ -1630,17 +1623,9 @@ index 000000000..2f21c20e5
 +            action_name,
 +        )?;
 +        let ts = common.ts;
-+        let snapshot = instance
-+            .snapshot_inputs(ts, udf_type, &common.action_callbacks)
++        let (run_request_args, log_line_receiver) = common
++            .into_run_request_args(&instance, fetch_client, udf_type)
 +            .await?;
-+        let (log_line_sender, log_line_receiver) = mpsc::unbounded_channel::<LogLine>();
-+        let run_request_args = common.into_run_request_args(
-+            &instance,
-+            snapshot,
-+            fetch_client,
-+            udf_type,
-+            log_line_sender,
-+        );
 +        let result = Self::drive_and_stream_log_lines(
 +            &instance.core,
 +            run_request_args,
@@ -1698,7 +1683,6 @@ index 000000000..2f21c20e5
 +        let http_request = HttpActionRequest { head, body };
 +        let action_name = Some(http_module_path.path().udf_path.to_string());
 +        let common = Self::decode_common_run_inputs(
-+            &instance,
 +            callback_client,
 +            identity,
 +            ts,
@@ -1713,17 +1697,9 @@ index 000000000..2f21c20e5
 +            action_name,
 +        )?;
 +        let ts = common.ts;
-+        let snapshot = instance
-+            .snapshot_inputs(ts, UdfType::HttpAction, &common.action_callbacks)
++        let (run_request_args, log_line_receiver) = common
++            .into_run_request_args(&instance, fetch_client, UdfType::HttpAction)
 +            .await?;
-+        let (log_line_sender, log_line_receiver) = mpsc::unbounded_channel::<LogLine>();
-+        let run_request_args = common.into_run_request_args(
-+            &instance,
-+            snapshot,
-+            fetch_client,
-+            UdfType::HttpAction,
-+            log_line_sender,
-+        );
 +        let (inner_response_sender, inner_response_receiver) = mpsc::unbounded_channel();
 +        let http_action_metadata = HttpActionMetadata {
 +            http_response_streamer: HttpActionResponseStreamer::new(inner_response_sender),
@@ -1868,14 +1844,13 @@ index 000000000..2f21c20e5
 +    part_tx.send(Ok(wire)).await.map_err(|_| ())
 +}
 +
-+fn count_rejected_before_execution(e: &anyhow::Error) {
-+    let Some(metadata) = e.downcast_ref::<ErrorMetadata>() else {
-+        return;
-+    };
-+    if !metadata.is_rejected_before_execution() {
-+        return;
++fn into_status(e: anyhow::Error) -> Status {
++    if let Some(metadata) = e.downcast_ref::<ErrorMetadata>()
++        && metadata.is_rejected_before_execution()
++    {
++        log_rejected_before_execution(metadata.short_msg.to_string());
 +    }
-+    log_rejected_before_execution(metadata.short_msg.to_string());
++    Status::from_anyhow(e)
 +}
 +
 +pub struct ResponseStream<T> {
@@ -1906,18 +1881,13 @@ index 000000000..2f21c20e5
 +        let fetch_client = self.fetch_client.clone();
 +        let callback_client = self.callback_client.clone();
 +        let handle = self.rt.spawn("funrun_run_function", async move {
-+            match Self::run(instance, fetch_client, callback_client, req, &part_tx).await {
-+                Ok(result) => {
-+                    let part = pb::funrun::RunFunctionResponsePart {
-+                        part: Some(pb::funrun::run_function_response_part::Part::Result(result)),
-+                    };
-+                    let _ = part_tx.send(Ok(part)).await;
-+                },
-+                Err(e) => {
-+                    count_rejected_before_execution(&e);
-+                    let _ = part_tx.send(Err(Status::from_anyhow(e))).await;
-+                },
-+            }
++            let part = Self::run(instance, fetch_client, callback_client, req, &part_tx)
++                .await
++                .map(|result| pb::funrun::RunFunctionResponsePart {
++                    part: Some(pb::funrun::run_function_response_part::Part::Result(result)),
++                })
++                .map_err(into_status);
++            let _ = part_tx.send(part).await;
 +        });
 +        Ok(Response::new(ResponseStream {
 +            inner: ReceiverStream::new(part_rx),
@@ -1935,18 +1905,13 @@ index 000000000..2f21c20e5
 +        let fetch_client = self.fetch_client.clone();
 +        let callback_client = self.callback_client.clone();
 +        let handle = self.rt.spawn("funrun_run_http_action", async move {
-+            match Self::run_http(instance, fetch_client, callback_client, req, &part_tx).await {
-+                Ok(result) => {
-+                    let part = pb::funrun::HttpActionResponsePart {
-+                        part: Some(pb::funrun::http_action_response_part::Part::Result(result)),
-+                    };
-+                    let _ = part_tx.send(Ok(part)).await;
-+                },
-+                Err(e) => {
-+                    count_rejected_before_execution(&e);
-+                    let _ = part_tx.send(Err(Status::from_anyhow(e))).await;
-+                },
-+            }
++            let part = Self::run_http(instance, fetch_client, callback_client, req, &part_tx)
++                .await
++                .map(|result| pb::funrun::HttpActionResponsePart {
++                    part: Some(pb::funrun::http_action_response_part::Part::Result(result)),
++                })
++                .map_err(into_status);
++            let _ = part_tx.send(part).await;
 +        });
 +        Ok(Response::new(ResponseStream {
 +            inner: ReceiverStream::new(part_rx),
@@ -1956,10 +1921,10 @@ index 000000000..2f21c20e5
 +}
 diff --git a/crates/funrun_server/src/snapshot.rs b/crates/funrun_server/src/snapshot.rs
 new file mode 100644
-index 000000000..4f45651fa
+index 000000000..2146c1a03
 --- /dev/null
 +++ b/crates/funrun_server/src/snapshot.rs
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,492 @@
 +use std::{
 +    sync::{
 +        Arc,
@@ -1994,6 +1959,7 @@ index 000000000..4f45651fa
 +    FollowerRetentionManager,
 +    FollowerTailerClient,
 +    SearchNotEnabled,
++    Snapshot,
 +    TableCountSnapshot,
 +    TableCounts,
 +    TextIndexManagerSnapshot,
@@ -2010,14 +1976,10 @@ index 000000000..4f45651fa
 +    FunctionRunnerCore,
 +};
 +use futures::FutureExt;
-+use indexing::{
-+    index_reader::{
-+        AttributedIndexReader,
-+        IndexReader,
-+    },
-+    index_registry::IndexRegistry,
++use indexing::index_reader::{
++    AttributedIndexReader,
++    IndexReader,
 +};
-+use isolate::client::IsolateClient;
 +use keybroker::{
 +    FunctionRunnerKeyBroker,
 +    Identity,
@@ -2030,13 +1992,9 @@ index 000000000..4f45651fa
 +    virtual_system_mapping,
 +};
 +use parking_lot::Mutex;
-+use search::{
-+    searcher::InProcessSearcher,
-+    TextIndexManager,
-+};
++use search::searcher::InProcessSearcher;
 +use sync_types::backoff::Backoff;
 +use usage_tracking::FunctionUsageTracker;
-+use value::TableMapping;
 +
 +use crate::{
 +    callbacks::HttpActionCallbacks,
@@ -2058,73 +2016,46 @@ index 000000000..4f45651fa
 +const WARMUP_BACKOFF_MAX: Duration = Duration::from_secs(5);
 +const SNAPSHOT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 +
-+type Attribution = Option<(IndexRegistry, TableMapping)>;
-+
 +pub struct InstanceRegistry<RT: Runtime> {
 +    rt: RT,
 +    require_ssl: bool,
 +    mode: FunrunMode,
 +    instance: FunrunInstanceConfig,
-+    isolate_client: IsolateClient<RT>,
 +    state: OnceLock<Arc<InstanceState<RT>>>,
 +    load_error_ts: Mutex<Option<u64>>,
 +}
 +
 +impl<RT: Runtime> InstanceRegistry<RT> {
 +    pub fn new(rt: RT, config: &FunrunConfig) -> anyhow::Result<Self> {
-+        let isolate_client = IsolateClient::new(
-+            rt.clone(),
-+            MAX_PERCENT_PER_CLIENT,
-+            *MAX_ISOLATE_WORKERS,
-+            funrun_isolate_worker(&rt),
-+        )?;
-+        tracing::info!(
-+            "[convex-funrun] shared isolate pool: {} workers",
-+            isolate_client.max_workers(),
++        anyhow::ensure!(
++            *MAX_ISOLATE_WORKERS > 0,
++            "MAX_ISOLATE_WORKERS must be at least 1"
 +        );
 +        Ok(Self {
 +            rt,
 +            require_ssl: config.require_ssl,
 +            mode: config.mode,
 +            instance: config.instance.clone(),
-+            isolate_client,
 +            state: OnceLock::new(),
 +            load_error_ts: Mutex::new(None),
 +        })
 +    }
 +
 +    pub fn isolate_workers(&self) -> (usize, usize) {
-+        let busy = if self.isolate_client.scheduler_alive() {
-+            self.isolate_client.active_workers()
-+        } else {
-+            0
-+        };
-+        (busy, self.isolate_client.max_workers())
-+    }
-+
-+    pub fn healthy(&self) -> bool {
-+        self.isolate_client.scheduler_alive()
-+            && self
-+                .state
-+                .get()
-+                .is_none_or(|state| state.source.tailer_alive())
-+    }
-+
-+    pub fn instance_ready(&self) -> bool {
-+        self.state.get().is_some_and(|state| state.source.ready())
++        self.state.get().map_or((0, *MAX_ISOLATE_WORKERS), |state| {
++            (
++                state.core.active_isolate_workers(),
++                state.core.max_isolate_workers(),
++            )
++        })
 +    }
 +
 +    pub async fn warm(&self) -> Arc<InstanceState<RT>> {
 +        let mut backoff = Backoff::new(WARMUP_BACKOFF_INITIAL, WARMUP_BACKOFF_MAX);
 +        loop {
-+            let loaded = InstanceState::load(
-+                self.rt.clone(),
-+                &self.instance,
-+                self.mode,
-+                self.require_ssl,
-+                self.isolate_client.clone(),
-+            )
-+            .await;
++            let loaded =
++                InstanceState::load(self.rt.clone(), &self.instance, self.mode, self.require_ssl)
++                    .await;
 +            *self.load_error_ts.lock() = loaded
 +                .as_ref()
 +                .err()
@@ -2145,11 +2076,10 @@ index 000000000..4f45651fa
 +
 +    pub fn health_report(&self) -> HealthReport {
 +        HealthReport {
-+            healthy: self.healthy(),
 +            mode: self.mode,
 +            instance: InstanceHealth {
 +                name: self.instance.instance_name.clone(),
-+                ready: self.instance_ready(),
++                ready: self.state.get().is_some_and(|state| state.source.ready()),
 +                last_load_error_unix_ts: *self.load_error_ts.lock(),
 +            },
 +        }
@@ -2167,13 +2097,6 @@ index 000000000..4f45651fa
 +}
 +
 +impl<RT: Runtime> SnapshotSource<RT> {
-+    fn tailer_alive(&self) -> bool {
-+        match self {
-+            Self::Follower { tailer, .. } => tailer.is_running(),
-+            Self::Stateless { .. } => true,
-+        }
-+    }
-+
 +    fn ready(&self) -> bool {
 +        match self {
 +            Self::Follower { tailer, .. } => tailer.is_ready(),
@@ -2198,7 +2121,6 @@ index 000000000..4f45651fa
 +        config: &FunrunInstanceConfig,
 +        mode: FunrunMode,
 +        require_ssl: bool,
-+        isolate_client: IsolateClient<RT>,
 +    ) -> anyhow::Result<Self> {
 +        let reader = db_connection::connect_persistence_reader(
 +            clusters::DbDriverTag::Postgres(common::types::PersistenceVersion::V5),
@@ -2221,19 +2143,21 @@ index 000000000..4f45651fa
 +            create_storage(rt.clone(), &storage_type, storage::StorageUseCase::Files).await?;
 +        let modules_storage =
 +            create_storage(rt.clone(), &storage_type, storage::StorageUseCase::Modules).await?;
-+        let core = FunctionRunnerCore::new_with_isolate_client(
++        let core = FunctionRunnerCore::new(
 +            rt.clone(),
 +            DeploymentStorage {
 +                files_storage,
 +                modules_storage,
 +            },
-+            isolate_client,
-+        );
++            MAX_PERCENT_PER_CLIENT,
++            funrun_isolate_worker(&rt),
++        )?;
 +        tracing::info!(
-+            "[convex-funrun] loaded instance {} ({:?} storage, {} mode)",
++            "[convex-funrun] loaded instance {} ({:?} storage, {} mode, {} isolate workers)",
 +            config.instance_name,
 +            storage_type,
 +            mode,
++            core.max_isolate_workers(),
 +        );
 +        Ok(Self {
 +            rt,
@@ -2286,12 +2210,15 @@ index 000000000..4f45651fa
 +        rt: &RT,
 +        reader: &Arc<dyn PersistenceReader>,
 +    ) -> anyhow::Result<(SnapshotSource<RT>, Arc<dyn RetentionValidator>, StorageType)> {
-+        let retention_validator: Arc<dyn RetentionValidator> =
-+            Arc::new(FollowerRetentionManager::new(rt.clone(), reader.clone()).await?);
++        let ts = new_static_repeatable_recent(reader.as_ref()).await?;
++        let retention_validator: Arc<dyn RetentionValidator> = Arc::new(
++            FollowerRetentionManager::new_with_repeatable_ts(rt.clone(), reader.clone(), ts)
++                .await?,
++        );
 +        let snapshot = DatabaseSnapshot::load(
 +            rt.clone(),
 +            reader.clone(),
-+            new_static_repeatable_recent(reader.as_ref()).await?,
++            ts,
 +            retention_validator.clone(),
 +            virtual_system_mapping().clone(),
 +        )
@@ -2319,11 +2246,11 @@ index 000000000..4f45651fa
 +        callbacks: &Arc<HttpActionCallbacks>,
 +    ) -> anyhow::Result<SnapshotInputs> {
 +        match (&self.source, udf_type) {
-+            (source, UdfType::Action | UdfType::HttpAction) => self.action_inputs(source, ts),
++            (_, UdfType::Action | UdfType::HttpAction) => self.action_inputs(ts),
 +            (SnapshotSource::Stateless { bootstrap_metadata }, _) => {
 +                let leader = Arc::new(LeaderSnapshot::new(callbacks.clone(), ts));
 +                Ok(SnapshotInputs {
-+                    index_reader: self.index_reader(ts, None)?,
++                    index_reader: attributed(self.persistence_snapshot(ts)?, None),
 +                    bootstrap_metadata: bootstrap_metadata.clone(),
 +                    table_count_snapshot: leader.clone(),
 +                    text_index_snapshot: leader,
@@ -2343,40 +2270,22 @@ index 000000000..4f45651fa
 +        }
 +    }
 +
-+    fn action_inputs(
-+        &self,
-+        source: &SnapshotSource<RT>,
-+        ts: RepeatableTimestamp,
-+    ) -> anyhow::Result<SnapshotInputs> {
-+        let (bootstrap_metadata, attribution) = match source {
-+            SnapshotSource::Follower { database, .. } => (
-+                database.bootstrap_metadata.clone(),
-+                database.latest_snapshot().ok().map(|snapshot| {
-+                    (
-+                        snapshot.index_registry,
-+                        snapshot.table_registry.table_mapping().clone(),
-+                    )
-+                }),
-+            ),
-+            SnapshotSource::Stateless { bootstrap_metadata } => (bootstrap_metadata.clone(), None),
++    fn action_inputs(&self, ts: RepeatableTimestamp) -> anyhow::Result<SnapshotInputs> {
++        let bootstrap_metadata = match &self.source {
++            SnapshotSource::Follower { database, .. } => database.bootstrap_metadata.clone(),
++            SnapshotSource::Stateless { bootstrap_metadata } => bootstrap_metadata.clone(),
 +        };
 +        Ok(SnapshotInputs {
-+            index_reader: self.index_reader(ts, attribution)?,
++            index_reader: attributed(self.persistence_snapshot(ts)?, None),
 +            bootstrap_metadata,
 +            table_count_snapshot: Arc::new(None::<TableCounts>),
 +            text_index_snapshot: Arc::new(SearchNotEnabled),
 +        })
 +    }
 +
-+    fn index_reader(
-+        &self,
-+        ts: RepeatableTimestamp,
-+        attribution: Attribution,
-+    ) -> anyhow::Result<Arc<dyn IndexReader>> {
-+        let persistence_snapshot =
-+            RepeatablePersistence::new(self.reader.clone(), ts, self.retention_validator.clone())
-+                .read_snapshot(ts)?;
-+        Ok(attributed(persistence_snapshot, attribution))
++    fn persistence_snapshot(&self, ts: RepeatableTimestamp) -> anyhow::Result<PersistenceSnapshot> {
++        RepeatablePersistence::new(self.reader.clone(), ts, self.retention_validator.clone())
++            .read_snapshot(ts)
 +    }
 +
 +    async fn prepare_follower_inputs(
@@ -2396,30 +2305,19 @@ index 000000000..4f45651fa
 +                ))
 +            })?;
 +        }
-+        let persistence =
-+            RepeatablePersistence::new(self.reader.clone(), ts, self.retention_validator.clone());
-+        let persistence_snapshot = persistence.read_snapshot(ts)?;
++        let persistence_snapshot = self.persistence_snapshot(ts)?;
 +        match database.snapshot(ts) {
 +            Ok(snapshot) => {
-+                let counts = snapshot
-+                    .table_counts
-+                    .context("follower snapshot has no table counts")?;
-+                Ok(SnapshotInputs {
-+                    index_reader: attributed(
-+                        persistence_snapshot,
-+                        Some((
-+                            snapshot.index_registry.clone(),
-+                            snapshot.table_registry.table_mapping().clone(),
-+                        )),
-+                    ),
-+                    bootstrap_metadata: database.bootstrap_metadata.clone(),
-+                    table_count_snapshot: Arc::new(Some(counts)),
-+                    text_index_snapshot: text_snapshot(
-+                        database,
-+                        snapshot.index_registry,
-+                        snapshot.text_indexes,
-+                    ),
-+                })
++                anyhow::ensure!(
++                    snapshot.table_counts.is_some(),
++                    "follower snapshot has no table counts"
++                );
++                Ok(follower_inputs(
++                    database,
++                    persistence_snapshot,
++                    database.bootstrap_metadata.clone(),
++                    snapshot,
++                ))
 +            },
 +            Err(error) if error.is_out_of_retention() => {
 +                self.full_cold_snapshot_inputs(database, ts, persistence_snapshot)
@@ -2448,22 +2346,12 @@ index 000000000..4f45651fa
 +        snapshot
 +            .load_search_indexes(FollowerOptions::FUNRUN)
 +            .await?;
-+        Ok(SnapshotInputs {
-+            index_reader: attributed(
-+                persistence_snapshot,
-+                Some((
-+                    snapshot.snapshot.index_registry.clone(),
-+                    snapshot.snapshot.table_registry.table_mapping().clone(),
-+                )),
-+            ),
-+            bootstrap_metadata: snapshot.bootstrap_metadata,
-+            table_count_snapshot: Arc::new(snapshot.snapshot.table_counts),
-+            text_index_snapshot: text_snapshot(
-+                database,
-+                snapshot.snapshot.index_registry,
-+                snapshot.snapshot.text_indexes,
-+            ),
-+        })
++        Ok(follower_inputs(
++            database,
++            persistence_snapshot,
++            snapshot.bootstrap_metadata,
++            snapshot.snapshot,
++        ))
 +    }
 +}
 +
@@ -2481,33 +2369,37 @@ index 000000000..4f45651fa
 +
 +fn attributed(
 +    persistence_snapshot: PersistenceSnapshot,
-+    attribution: Attribution,
++    snapshot: Option<&Snapshot>,
 +) -> Arc<dyn IndexReader> {
-+    let (index_registry, table_mapping) = attribution.unzip();
 +    Arc::new(AttributedIndexReader::new(
 +        persistence_snapshot,
 +        IndexScanCaller::FunctionRunner,
-+        index_registry,
-+        table_mapping,
++        snapshot.map(|snapshot| snapshot.index_registry.clone()),
++        snapshot.map(|snapshot| snapshot.table_registry.table_mapping().clone()),
 +    ))
 +}
 +
-+fn text_snapshot<RT: Runtime>(
++fn follower_inputs<RT: Runtime>(
 +    database: &Database<RT>,
-+    index_registry: IndexRegistry,
-+    text_indexes: TextIndexManager,
-+) -> Arc<dyn TransactionTextSnapshot> {
-+    Arc::new(TextIndexManagerSnapshot::new(
-+        index_registry,
-+        text_indexes,
-+        database.searcher.clone(),
-+        database.search_storage.clone(),
-+    ))
++    persistence_snapshot: PersistenceSnapshot,
++    bootstrap_metadata: BootstrapMetadata,
++    snapshot: Snapshot,
++) -> SnapshotInputs {
++    SnapshotInputs {
++        index_reader: attributed(persistence_snapshot, Some(&snapshot)),
++        bootstrap_metadata,
++        table_count_snapshot: Arc::new(snapshot.table_counts),
++        text_index_snapshot: Arc::new(TextIndexManagerSnapshot::new(
++            snapshot.index_registry,
++            snapshot.text_indexes,
++            database.searcher.clone(),
++            database.search_storage.clone(),
++        )),
++    }
 +}
 +
 +#[derive(serde::Serialize)]
 +pub struct HealthReport {
-+    pub healthy: bool,
 +    pub mode: FunrunMode,
 +    pub instance: InstanceHealth,
 +}

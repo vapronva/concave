@@ -24,10 +24,10 @@ index 4512444b7..defcb2bdc 100644
      /// Credential injected by the authenticated CLI for calls from this local
 diff --git a/crates/local_backend/src/cors.rs b/crates/local_backend/src/cors.rs
 new file mode 100644
-index 000000000..ace297ff1
+index 000000000..67b42f241
 --- /dev/null
 +++ b/crates/local_backend/src/cors.rs
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,64 @@
 +use std::sync::LazyLock;
 +
 +use tower_http::cors::{
@@ -56,7 +56,8 @@ index 000000000..ace297ff1
 +                    && url.password().is_none()
 +                    && url.path() == "/"
 +                    && url.query().is_none()
-+                    && url.fragment().is_none() =>
++                    && url.fragment().is_none()
++                    && url.host_str().is_some_and(|host| !host.contains('*')) =>
 +            {
 +                url.origin()
 +                    .ascii_serialization()
@@ -82,7 +83,7 @@ index 000000000..ace297ff1
 +    let allowed = allowed_origins();
 +    if allowed.is_empty() {
 +        tracing::warn!(
-+            "[concave] CONVEX_ALLOWED_ORIGINS unset; CORS responses will include no \
++            "[concave] no valid CONVEX_ALLOWED_ORIGINS entries; CORS responses will include no \
 +             Access-Control-Allow-Origin header"
 +        );
 +        return layer
@@ -93,10 +94,10 @@ index 000000000..ace297ff1
 +}
 diff --git a/crates/local_backend/src/leadership.rs b/crates/local_backend/src/leadership.rs
 new file mode 100644
-index 000000000..252ddc2a1
+index 000000000..ebb694bc0
 --- /dev/null
 +++ b/crates/local_backend/src/leadership.rs
-@@ -0,0 +1,1172 @@
+@@ -0,0 +1,1182 @@
 +use std::{
 +    convert::Infallible,
 +    future::Future,
@@ -138,7 +139,10 @@ index 000000000..252ddc2a1
 +};
 +use clusters::DbDriverTag;
 +use common::{
++    backoff::Backoff,
++    errors::is_transient_db_error,
 +    http::{
++        concave::FUNRUN_CALLBACK_PREFIX,
 +        serve_http,
 +        ConvexHttpService,
 +        MakeSocket,
@@ -242,15 +246,39 @@ index 000000000..252ddc2a1
 +    }
 +}
 +
++#[derive(Clone, Copy)]
 +enum Role {
 +    Follower,
 +    Promoting,
-+    Leader(Arc<dyn Persistence>),
++    Leader(Option<i64>),
++}
++
++impl Role {
++    fn label(self) -> &'static str {
++        match self {
++            Self::Follower => "follower",
++            Self::Promoting => "promoting",
++            Self::Leader(_) => "leader",
++        }
++    }
++
++    fn demotion_refusal(self, expected_lease_ts: Option<i64>) -> Option<&'static str> {
++        match self {
++            Self::Leader(lease_ts)
++                if expected_lease_ts.is_some_and(|expected| lease_ts != Some(expected)) =>
++            {
++                Some("the lease changed since this demotion was decided; not demoting")
++            },
++            Self::Leader(_) => None,
++            Self::Follower => Some("already a follower; nothing to demote"),
++            Self::Promoting => Some("a promotion is in progress; retry after it completes"),
++        }
++    }
 +}
 +
 +struct RoleState {
 +    role: parking_lot::Mutex<Role>,
-+    lease_probe_last_ok: parking_lot::Mutex<Option<Instant>>,
++    lease_verified_at: parking_lot::Mutex<Option<Instant>>,
 +    preempt_signal: ShutdownSignal,
 +}
 +
@@ -260,102 +288,63 @@ index 000000000..252ddc2a1
 +    AlreadyLeader,
 +}
 +
-+enum DemotionCheck {
-+    Leader,
-+    Follower,
-+    Promoting,
-+    LeaseChanged,
-+}
-+
-+struct RoleSnapshot {
-+    label: &'static str,
-+    is_leader: bool,
-+    lease_ts: Option<i64>,
-+}
-+
 +impl RoleState {
 +    fn new(preempt_signal: ShutdownSignal) -> Self {
 +        Self {
 +            role: parking_lot::Mutex::new(Role::Follower),
-+            lease_probe_last_ok: parking_lot::Mutex::new(None),
++            lease_verified_at: parking_lot::Mutex::new(None),
 +            preempt_signal,
 +        }
 +    }
 +
-+    fn snapshot(&self) -> RoleSnapshot {
-+        let role = self.role.lock();
-+        let (label, lease_ts) = match &*role {
-+            Role::Follower => ("follower", None),
-+            Role::Promoting => ("promoting", None),
-+            Role::Leader(persistence) => ("leader", persistence.lease_ts()),
-+        };
-+        RoleSnapshot {
-+            label,
-+            is_leader: matches!(&*role, Role::Leader(_)),
-+            lease_ts,
-+        }
++    fn current(&self) -> Role {
++        *self.role.lock()
 +    }
 +
 +    fn is_leader(&self) -> bool {
-+        matches!(&*self.role.lock(), Role::Leader(_))
++        matches!(self.current(), Role::Leader(_))
 +    }
 +
 +    fn begin_promotion(&self) -> PromotionAttempt {
 +        let mut role = self.role.lock();
-+        match &*role {
-+            Role::Follower => {},
-+            Role::Promoting => return PromotionAttempt::AlreadyInProgress,
-+            Role::Leader(_) => return PromotionAttempt::AlreadyLeader,
++        match *role {
++            Role::Follower => {
++                *role = Role::Promoting;
++                PromotionAttempt::Started
++            },
++            Role::Promoting => PromotionAttempt::AlreadyInProgress,
++            Role::Leader(_) => PromotionAttempt::AlreadyLeader,
 +        }
-+        *role = Role::Promoting;
-+        PromotionAttempt::Started
 +    }
 +
-+    fn install(&self, persistence: Arc<dyn Persistence>) {
-+        *self.role.lock() = Role::Leader(persistence);
++    fn install(&self, lease_ts: Option<i64>) {
++        *self.role.lock() = Role::Leader(lease_ts);
 +    }
 +
 +    fn abort_promotion(&self) {
 +        *self.role.lock() = Role::Follower;
 +    }
 +
-+    fn check_demotion(&self, expected_lease_ts: Option<i64>) -> DemotionCheck {
-+        let persistence = match &*self.role.lock() {
-+            Role::Leader(persistence) => persistence.clone(),
-+            Role::Promoting => return DemotionCheck::Promoting,
-+            Role::Follower => return DemotionCheck::Follower,
-+        };
-+        if expected_lease_ts.is_some_and(|expected| persistence.lease_ts() != Some(expected)) {
-+            return DemotionCheck::LeaseChanged;
-+        }
-+        DemotionCheck::Leader
-+    }
-+
 +    fn lease_unverified_secs(&self) -> Option<u64> {
-+        self.lease_probe_last_ok
-+            .lock()
-+            .map(|t| t.elapsed().as_secs())
++        self.lease_verified_at.lock().map(|t| t.elapsed().as_secs())
 +    }
 +
-+    fn record_lease_probe(&self) {
-+        *self.lease_probe_last_ok.lock() = Some(Instant::now());
++    fn record_lease_verified(&self) {
++        *self.lease_verified_at.lock() = Some(Instant::now());
 +    }
 +
 +    async fn watch_lease(&self, runtime: ProdRuntime, rw_persistence: Arc<dyn Persistence>) {
 +        let mut non_transient_failures = 0;
-+        let mut transient_failures: usize = 0;
++        let mut transient_failures = 0;
 +        loop {
 +            match rw_persistence.lease_held().await {
 +                Ok(true) => {
 +                    non_transient_failures = 0;
 +                    transient_failures = 0;
-+                    self.record_lease_probe();
++                    self.record_lease_verified();
 +                },
-+                Ok(false) => {
-+                    self.record_lease_probe();
-+                    break;
-+                },
-+                Err(e) if common::errors::is_transient_db_error(&e) => {
++                Ok(false) => break,
++                Err(e) if is_transient_db_error(&e) => {
 +                    non_transient_failures = 0;
 +                    transient_failures += 1;
 +                    if transient_failures % TRANSIENT_HEARTBEAT_EVERY == 0 {
@@ -424,11 +413,17 @@ index 000000000..252ddc2a1
 +        "dynamic backend roles require Postgres because MySQL/SQLite do not implement the HA \
 +         lease fencing contract"
 +    );
++    if control_plane_token.is_some() {
++        postgres_seed(&config, runtime.clone())?;
++    }
 +    let boot_as_follower = match configured_role {
 +        BackendRole::Follower => true,
 +        BackendRole::Leader => {
 +            control_plane_token.is_some()
-+                && postgres_database_initialized(&config, runtime.clone()).await?
++                && retry_unreachable(&runtime, "boot-role probe", || {
++                    postgres_database_initialized(&config, runtime.clone())
++                })
++                .await?
 +        },
 +    };
 +    let rw_persistence = if boot_as_follower {
@@ -463,25 +458,7 @@ index 000000000..252ddc2a1
 +                     promotion"
 +                );
 +            }
-+            let reader = connect_persistence_reader(
-+                config.db,
-+                &config.db_spec,
-+                !config.do_not_require_ssl,
-+                &config.name(),
-+                deployment_id(&config),
-+                runtime.clone(),
-+            )
-+            .await?;
-+            tracing::info!("[concave] starting in FOLLOWER mode (read-only, no lease)");
-+            Database::load_follower(
-+                reader,
-+                runtime.clone(),
-+                searcher.clone(),
-+                virtual_system_mapping().clone(),
-+                database::FollowerOptions::BACKEND,
-+                config.name(),
-+            )
-+            .await?
++            load_follower(&runtime, &config, &searcher).await?
 +        },
 +    };
 +    let node = Arc::new(HaNode {
@@ -520,7 +497,7 @@ index 000000000..252ddc2a1
 +            tracing::info!("[concave] lease-watch needs Postgres; skipping");
 +            return;
 +        }
-+        self.role.record_lease_probe();
++        self.role.record_lease_verified();
 +        let node = self.clone();
 +        self.runtime.spawn_background("lease_watch", async move {
 +            node.role
@@ -546,10 +523,11 @@ index 000000000..252ddc2a1
 +        rw_persistence: Arc<dyn Persistence>,
 +        deleted_tablet_receiver: tokio::sync::mpsc::Receiver<value::TabletId>,
 +    ) -> anyhow::Result<()> {
++        let lease_ts = rw_persistence.lease_ts();
 +        let app = make_app(
 +            self.runtime.clone(),
 +            self.config.clone(),
-+            rw_persistence.clone(),
++            rw_persistence,
 +            self.database.clone(),
 +            self.searcher.clone(),
 +            deleted_tablet_receiver,
@@ -559,28 +537,31 @@ index 000000000..252ddc2a1
 +        )
 +        .await?;
 +        tracing::info!("[concave] leader app built");
-+        self.install_leader(app, rw_persistence)
++        self.install_leader(app, lease_ts)
 +    }
 +
 +    fn install_leader(
 +        self: &Arc<Self>,
 +        app: LocalAppState,
-+        rw_persistence: Arc<dyn Persistence>,
++        lease_ts: Option<i64>,
 +    ) -> anyhow::Result<()> {
++        let snapshot = crate::node_action_callbacks::funrun_snapshot_routes(app.clone());
++        let callbacks = crate::router::action_callback_routes(app.clone())
++            .with_state(app.clone())
++            .merge(snapshot.clone());
 +        let router = admitted(
 +            crate::router::router(app.clone()),
 +            "backend",
 +            *HTTP_SERVER_MAX_CONCURRENT_REQUESTS,
-+            control_routes(self.clone()).nest(
-+                "/api/actions",
-+                crate::node_action_callbacks::funrun_snapshot_routes(app.clone()),
-+            ),
++            control_routes(self.clone())
++                .nest("/api/actions", snapshot)
++                .nest(&format!("{FUNRUN_CALLBACK_PREFIX}/api/actions"), callbacks),
 +        );
 +        anyhow::ensure!(
 +            self.app.set(app).is_ok() && self.router.set(router).is_ok(),
 +            "a leader is already installed in this process"
 +        );
-+        self.role.install(rw_persistence);
++        self.role.install(lease_ts);
 +        Ok(())
 +    }
 +}
@@ -595,9 +576,7 @@ index 000000000..252ddc2a1
 +    config.convex_site_url()?.parse::<EnvVarValue>()?;
 +    InsightsProxy::from_env()?;
 +    isolate::client::initialize_v8();
-+    if let Ok(funrun_addr) = std::env::var("CONVEX_FUNRUN_ADDR")
-+        && !funrun_addr.is_empty()
-+    {
++    if let Some(funrun_addr) = funrun_addr() {
 +        function_runner::remote::preflight(&funrun_addr)?;
 +    }
 +    let mut tx = database.begin_system().await?;
@@ -647,10 +626,7 @@ index 000000000..252ddc2a1
 +    database: &Database<ProdRuntime>,
 +    runtime: ProdRuntime,
 +) -> anyhow::Result<Arc<dyn FunctionRunner<ProdRuntime>>> {
-+    let Some(funrun_addr) = std::env::var("CONVEX_FUNRUN_ADDR")
-+        .ok()
-+        .filter(|addr| !addr.is_empty())
-+    else {
++    let Some(funrun_addr) = funrun_addr() else {
 +        return Ok(local);
 +    };
 +    tracing::info!("[funrun] offloading UDF execution to remote funrun fleet at {funrun_addr}");
@@ -664,6 +640,12 @@ index 000000000..252ddc2a1
 +        local,
 +        database.clone(),
 +    )?))
++}
++
++fn funrun_addr() -> Option<String> {
++    std::env::var("CONVEX_FUNRUN_ADDR")
++        .ok()
++        .filter(|addr| !addr.is_empty())
 +}
 +
 +pub struct RedactClientLogs(pub bool);
@@ -721,11 +703,64 @@ index 000000000..252ddc2a1
 +    .await
 +}
 +
-+async fn postgres_database_initialized(
++async fn load_follower(
++    runtime: &ProdRuntime,
++    config: &LocalConfig,
++    searcher: &Arc<InProcessSearcher<ProdRuntime>>,
++) -> anyhow::Result<Database<ProdRuntime>> {
++    retry_unreachable(runtime, "follower load", async || {
++        let reader = connect_persistence_reader(
++            config.db,
++            &config.db_spec,
++            !config.do_not_require_ssl,
++            &config.name(),
++            deployment_id(config),
++            runtime.clone(),
++        )
++        .await?;
++        tracing::info!("[concave] starting in FOLLOWER mode (read-only, no lease)");
++        Database::load_follower(
++            reader,
++            runtime.clone(),
++            searcher.clone(),
++            virtual_system_mapping().clone(),
++            database::FollowerOptions::BACKEND,
++            config.name(),
++        )
++        .await
++    })
++    .await
++}
++
++async fn retry_unreachable<T>(
++    runtime: &ProdRuntime,
++    stage: &str,
++    attempt: impl AsyncFn() -> anyhow::Result<T>,
++) -> anyhow::Result<T> {
++    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(10));
++    let mut last_error = String::new();
++    loop {
++        let e = match attempt().await {
++            Ok(value) => return Ok(value),
++            Err(e) => e,
++        };
++        if !PostgresPersistence::is_unreachable_error(&e) && !is_transient_db_error(&e) {
++            return Err(e);
++        }
++        let error = format!("{e:#}");
++        if error != last_error {
++            tracing::warn!("[concave] {stage}: Postgres unreachable; retrying: {error}");
++            last_error = error;
++        }
++        runtime.wait(backoff.fail(&mut runtime.rng())).await;
++    }
++}
++
++fn postgres_seed(
 +    config: &LocalConfig,
 +    runtime: ProdRuntime,
-+) -> anyhow::Result<bool> {
-+    match persistence_seed(
++) -> anyhow::Result<PersistenceSeed<ProdRuntime>> {
++    persistence_seed(
 +        config.db,
 +        &config.db_spec,
 +        ConnectPersistenceFlags {
@@ -737,7 +772,14 @@ index 000000000..252ddc2a1
 +        None,
 +        runtime,
 +        true,
-+    )? {
++    )
++}
++
++async fn postgres_database_initialized(
++    config: &LocalConfig,
++    runtime: ProdRuntime,
++) -> anyhow::Result<bool> {
++    match postgres_seed(config, runtime)? {
 +        PersistenceSeed::Postgres {
 +            config: pg_config,
 +            options,
@@ -948,11 +990,10 @@ index 000000000..252ddc2a1
 +
 +async fn leadership(State(node): State<Arc<HaNode>>) -> Response {
 +    let latest_ts = *node.database.now_ts_for_reads();
-+    let role = node.role.snapshot();
-+    let lease_unverified_secs = if role.is_leader {
-+        node.role.lease_unverified_secs()
-+    } else {
-+        None
++    let role = node.role.current();
++    let (lease_ts, lease_unverified_secs) = match role {
++        Role::Leader(lease_ts) => (lease_ts, node.role.lease_unverified_secs()),
++        Role::Follower | Role::Promoting => (None, None),
 +    };
 +    let tailer_healthy = node
 +        .database
@@ -961,9 +1002,9 @@ index 000000000..252ddc2a1
 +        .ok()
 +        .map(|tailer| tailer.is_healthy());
 +    axum::Json(LeadershipResponse {
-+        role: role.label,
-+        is_leader: role.is_leader,
-+        lease_ts: role.lease_ts,
++        role: role.label(),
++        is_leader: matches!(role, Role::Leader(_)),
++        lease_ts,
 +        lease_unverified_secs,
 +        latest_ts: u64::from(latest_ts),
 +        tailer_healthy,
@@ -1050,35 +1091,15 @@ index 000000000..252ddc2a1
 +}
 +
 +#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
 +struct DemoteParams {
 +    lease_ts: Option<i64>,
 +}
 +
 +async fn demote(State(node): State<Arc<HaNode>>, Query(params): Query<DemoteParams>) -> Response {
-+    match node.role.check_demotion(params.lease_ts) {
-+        DemotionCheck::Leader => {},
-+        DemotionCheck::LeaseChanged => {
-+            return (
-+                StatusCode::CONFLICT,
-+                "the lease changed since this demotion was decided; not demoting",
-+            )
-+                .into_response();
-+        },
-+        DemotionCheck::Follower => {
-+            return (
-+                StatusCode::CONFLICT,
-+                "already a follower; nothing to demote",
-+            )
-+                .into_response();
-+        },
-+        DemotionCheck::Promoting => {
-+            return (
-+                StatusCode::CONFLICT,
-+                "a promotion is in progress; retry after it completes",
-+            )
-+                .into_response();
-+        },
-+    };
++    if let Some(refusal) = node.role.current().demotion_refusal(params.lease_ts) {
++        return (StatusCode::CONFLICT, refusal).into_response();
++    }
 +    node.role
 +        .preempt_signal
 +        .signal(anyhow::anyhow!("backend demoted; restarting"));
@@ -1104,10 +1125,7 @@ index 000000000..252ddc2a1
 +        },
 +        Router,
 +    };
-+    use common::{
-+        persistence::Persistence,
-+        shutdown::ShutdownSignal,
-+    };
++    use common::shutdown::ShutdownSignal;
 +    use http::StatusCode;
 +    use tokio::sync::Notify;
 +    use tower::{
@@ -1118,7 +1136,6 @@ index 000000000..252ddc2a1
 +    use super::{
 +        admitted,
 +        follower_routes,
-+        DemotionCheck,
 +        PromotionAttempt,
 +        RoleRouter,
 +        RoleState,
@@ -1249,20 +1266,14 @@ index 000000000..252ddc2a1
 +        assert_eq!(text(after).await, "leader");
 +    }
 +
-+    #[tokio::test]
-+    async fn demotion_is_compared_against_the_current_lease() {
-+        let dir = tempfile::TempDir::new().unwrap();
-+        let path = dir.path().join("role.sqlite3");
-+        let persistence: Arc<dyn Persistence> =
-+            Arc::new(sqlite::SqlitePersistence::new(path.to_str().unwrap()).unwrap());
++    #[test]
++    fn demotion_is_compared_against_the_current_lease() {
 +        let role = RoleState::new(ShutdownSignal::panic());
-+        assert!(matches!(role.check_demotion(None), DemotionCheck::Follower));
-+        role.install(persistence);
-+        assert!(matches!(
-+            role.check_demotion(Some(7)),
-+            DemotionCheck::LeaseChanged
-+        ));
-+        assert!(matches!(role.check_demotion(None), DemotionCheck::Leader));
++        assert!(role.current().demotion_refusal(None).is_some());
++        role.install(Some(1));
++        assert!(role.current().demotion_refusal(Some(7)).is_some());
++        assert_eq!(role.current().demotion_refusal(Some(1)), None);
++        assert_eq!(role.current().demotion_refusal(None), None);
 +        assert!(matches!(
 +            role.begin_promotion(),
 +            PromotionAttempt::AlreadyLeader

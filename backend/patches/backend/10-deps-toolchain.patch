@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 2d191752f..f20dc6a10 100644
+index 2d191752f..7953f49ee 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -4610,6 +4610,8 @@ dependencies = [
@@ -11,7 +11,7 @@ index 2d191752f..f20dc6a10 100644
   "common",
   "convex_sync_types",
   "database",
-@@ -4624,19 +4626,68 @@ dependencies = [
+@@ -4624,19 +4626,67 @@ dependencies = [
   "model",
   "moka",
   "parking_lot",
@@ -53,7 +53,6 @@ index 2d191752f..f20dc6a10 100644
 + "futures",
 + "http 1.5.0",
 + "indexing",
-+ "isolate",
 + "keybroker",
 + "metrics",
 + "model",
@@ -80,7 +79,7 @@ index 2d191752f..f20dc6a10 100644
  [[package]]
  name = "funty"
  version = "2.0.0"
-@@ -6762,6 +6813,7 @@ dependencies = [
+@@ -6762,6 +6812,7 @@ dependencies = [
   "http_client",
   "hyper-util",
   "indexing",
@@ -88,7 +87,7 @@ index 2d191752f..f20dc6a10 100644
   "jsonschema",
   "keybroker",
   "maplit",
-@@ -6770,7 +6822,10 @@ dependencies = [
+@@ -6770,7 +6821,10 @@ dependencies = [
   "moka",
   "node_executor",
   "parking_lot",
@@ -99,16 +98,8 @@ index 2d191752f..f20dc6a10 100644
   "reqwest 0.13.4",
   "roles",
   "runtime",
-@@ -6780,6 +6835,7 @@ dependencies = [
-  "serde_json",
-  "serde_with",
-  "shape_inference",
-+ "sqlite",
-  "storage",
-  "streaming_export",
-  "sync",
 diff --git a/crates/local_backend/Cargo.toml b/crates/local_backend/Cargo.toml
-index dcd71ff34..397c093a1 100644
+index dcd71ff34..1d74451f1 100644
 --- a/crates/local_backend/Cargo.toml
 +++ b/crates/local_backend/Cargo.toml
 @@ -73,6 +73,7 @@ http-body-util = { workspace = true }
@@ -129,14 +120,6 @@ index dcd71ff34..397c093a1 100644
  reqwest = { workspace = true }
  roles = { workspace = true }
  runtime = { workspace = true }
-@@ -115,6 +119,7 @@ vergen = { workspace = true, features = ["git", "gitcl"] }
- 
- [dev-dependencies]
- application = { workspace = true, features = ["testing"] }
-+sqlite = { workspace = true }
- authentication = { workspace = true, features = ["testing"] }
- clusters = { workspace = true, features = ["testing"] }
- common = { workspace = true, features = ["testing"] }
 diff --git a/rust-toolchain b/rust-toolchain
 index 1ba2c04ca..9f3941942 100644
 --- a/rust-toolchain

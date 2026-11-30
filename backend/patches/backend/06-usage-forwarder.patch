@@ -1,14 +1,13 @@
 diff --git a/crates/local_backend/src/usage_forwarder.rs b/crates/local_backend/src/usage_forwarder.rs
 new file mode 100644
-index 000000000..fb1b5e8c0
+index 000000000..057501433
 --- /dev/null
 +++ b/crates/local_backend/src/usage_forwarder.rs
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,492 @@
 +use std::{
 +    sync::{
 +        atomic::{
 +            AtomicBool,
-+            AtomicU64,
 +            Ordering,
 +        },
 +        Arc,
@@ -46,18 +45,11 @@ index 000000000..fb1b5e8c0
 +    log_counter,
 +    register_convex_counter,
 +};
-+use parking_lot::Mutex;
 +use reqwest::Client;
 +use roles::RequireDeploymentOp;
 +use tokio::{
-+    sync::{
-+        mpsc,
-+        oneshot,
-+    },
-+    time::{
-+        timeout,
-+        Duration,
-+    },
++    sync::mpsc,
++    time::Duration,
 +};
 +
 +use crate::{
@@ -66,7 +58,7 @@ index 000000000..fb1b5e8c0
 +};
 +
 +const USAGE_FORWARDER_CHANNEL_CAPACITY: usize = 2048;
-+const USAGE_FORWARDER_MAX_BATCHES_PER_POST: usize = 32;
++const USAGE_FORWARDER_MAX_BATCHES_PER_POST: u64 = 32;
 +const USAGE_FORWARDER_MAX_POST_BYTES: usize = 4 << 20;
 +const SELF_HOSTED_USAGE_QUERY_PATH: &str = "/api/dashboard/teams/0/usage/query";
 +
@@ -74,12 +66,35 @@ index 000000000..fb1b5e8c0
 +
 +register_convex_counter!(
 +    USAGE_FORWARDER_DROPPED_BATCHES_TOTAL,
-+    "Usage-event batches dropped (channel full/closed, sink 4xx, retries exhausted, shutdown)"
++    "Usage-event batches dropped (channel full/closed, sink 4xx, retries exhausted)"
 +);
 +
 +fn is_insight(event: &UsageEvent) -> bool {
 +    matches!(event, UsageEvent::FunctionCall { fields } if fields.is_occ)
 +        || matches!(event, UsageEvent::InsightReadLimit { .. })
++}
++
++fn insight_events(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
++    let call = events.iter().find_map(|event| match event {
++        UsageEvent::FunctionCall { fields } => Some(fields),
++        _ => None,
++    });
++    if call.is_some_and(|fields| !fields.is_tracked) {
++        return Vec::new();
++    }
++    let caller_component = call.map(|fields| fields.component_path.clone());
++    events
++        .into_iter()
++        .filter(is_insight)
++        .map(|mut event| {
++            if let (UsageEvent::InsightReadLimit { component_path, .. }, Some(caller_component)) =
++                (&mut event, &caller_component)
++            {
++                component_path.clone_from(caller_component);
++            }
++            event
++        })
++        .collect()
 +}
 +
 +fn now_millis() -> i64 {
@@ -143,12 +158,9 @@ index 000000000..fb1b5e8c0
 +}
 +
 +#[derive(Debug)]
-+pub struct HttpUsageForwarder {
++struct HttpUsageForwarder {
 +    tx: mpsc::Sender<Batch>,
-+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
-+    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 +    dropping: AtomicBool,
-+    outstanding: Arc<AtomicU64>,
 +}
 +
 +struct Sink {
@@ -168,7 +180,7 @@ index 000000000..fb1b5e8c0
 +) -> (Batch, u64, Option<Batch>) {
 +    let mut batches: u64 = 1;
 +    let mut bytes = json_len(&events);
-+    while batches < USAGE_FORWARDER_MAX_BATCHES_PER_POST as u64 {
++    while batches < USAGE_FORWARDER_MAX_BATCHES_PER_POST {
 +        let Ok(more) = rx.try_recv() else {
 +            break;
 +        };
@@ -185,9 +197,6 @@ index 000000000..fb1b5e8c0
 +
 +impl Sink {
 +    async fn post(&self, events: Batch, batches: u64) {
-+        if events.is_empty() {
-+            return;
-+        }
 +        let body = serde_json::json!({
 +            "deployment": self.deployment,
 +            "read_limits": {
@@ -206,16 +215,16 @@ index 000000000..fb1b5e8c0
 +                Ok(resp) if resp.status().is_success() => return,
 +                Ok(resp) => {
 +                    let status = resp.status();
-+                    let body = resp.text().await.unwrap_or_default();
-+                    let body: String = body.trim().chars().take(200).collect();
++                    let detail = resp.text().await.unwrap_or_default();
++                    let detail: String = detail.trim().chars().take(200).collect();
 +                    if status.is_client_error() {
 +                        tracing::error!(
-+                            "usage sink rejected the batch ({status}: {body}); dropping it"
++                            "usage sink rejected the batch ({status}: {detail}); dropping it"
 +                        );
 +                        log_counter(&USAGE_FORWARDER_DROPPED_BATCHES_TOTAL, batches);
 +                        return;
 +                    }
-+                    tracing::warn!("usage sink returned {status} ({body}) (attempt {attempt}/3)");
++                    tracing::warn!("usage sink returned {status} ({detail}) (attempt {attempt}/3)");
 +                },
 +                Err(e) => tracing::warn!("usage sink post failed (attempt {attempt}/3): {e}"),
 +            }
@@ -226,37 +235,10 @@ index 000000000..fb1b5e8c0
 +        tracing::error!("usage sink batch permanently failed after 3 attempts");
 +        log_counter(&USAGE_FORWARDER_DROPPED_BATCHES_TOTAL, batches);
 +    }
-+
-+    async fn post_coalesced(
-+        &self,
-+        rx: &mut mpsc::Receiver<Batch>,
-+        events: Batch,
-+        outstanding: &AtomicU64,
-+    ) -> Option<Batch> {
-+        let (events, batches, carry) = coalesce_batches(rx, events);
-+        self.post(events, batches).await;
-+        outstanding.fetch_sub(batches, Ordering::Relaxed);
-+        carry
-+    }
-+
-+    async fn drain(&self, rx: &mut mpsc::Receiver<Batch>, outstanding: &AtomicU64) {
-+        let mut carry = None;
-+        loop {
-+            let events = match carry.take().or_else(|| rx.try_recv().ok()) {
-+                Some(events) => events,
-+                None => return,
-+            };
-+            carry = self.post_coalesced(rx, events, outstanding).await;
-+        }
-+    }
 +}
 +
 +impl HttpUsageForwarder {
-+    pub fn new(
-+        url: reqwest::Url,
-+        token: Option<String>,
-+        deployment: String,
-+    ) -> anyhow::Result<Self> {
++    fn new(url: reqwest::Url, token: Option<String>, deployment: String) -> anyhow::Result<Self> {
 +        let sink = Sink {
 +            client: Client::builder()
 +                .timeout(Duration::from_secs(30))
@@ -267,35 +249,24 @@ index 000000000..fb1b5e8c0
 +            deployment,
 +        };
 +        let (tx, mut rx) = mpsc::channel::<Batch>(USAGE_FORWARDER_CHANNEL_CAPACITY);
-+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-+        let outstanding = Arc::new(AtomicU64::new(0));
-+        let worker_outstanding = outstanding.clone();
-+        let worker = tokio::spawn(async move {
-+            let mut carry: Option<Batch> = None;
++        tokio::spawn(async move {
++            let mut carry = None;
 +            loop {
 +                let events = match carry.take() {
 +                    Some(events) => events,
-+                    None => tokio::select! {
-+                        Some(events) = rx.recv() => events,
-+                        _ = &mut shutdown_rx => {
-+                            rx.close();
-+                            sink.drain(&mut rx, &worker_outstanding).await;
-+                            break;
-+                        },
-+                        else => break,
++                    None => match rx.recv().await {
++                        Some(events) => events,
++                        None => break,
 +                    },
 +                };
-+                carry = sink
-+                    .post_coalesced(&mut rx, events, &worker_outstanding)
-+                    .await;
++                let (events, batches, rest) = coalesce_batches(&mut rx, events);
++                sink.post(events, batches).await;
++                carry = rest;
 +            }
 +        });
 +        Ok(Self {
 +            tx,
-+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
-+            worker: Mutex::new(Some(worker)),
 +            dropping: AtomicBool::new(false),
-+            outstanding,
 +        })
 +    }
 +}
@@ -304,15 +275,13 @@ index 000000000..fb1b5e8c0
 +impl UsageEventLogger for HttpUsageForwarder {
 +    async fn record_async(&self, events: Vec<UsageEvent>) {
 +        let timestamp = now_millis();
-+        let events: Batch = events
++        let events: Batch = insight_events(events)
 +            .into_iter()
-+            .filter(is_insight)
 +            .filter_map(|event| stamp(event, timestamp))
 +            .collect();
 +        if events.is_empty() {
 +            return;
 +        }
-+        self.outstanding.fetch_add(1, Ordering::Relaxed);
 +        match self.tx.try_send(events) {
 +            Ok(()) => {
 +                if self.dropping.swap(false, Ordering::Relaxed) {
@@ -320,7 +289,6 @@ index 000000000..fb1b5e8c0
 +                }
 +            },
 +            Err(e) => {
-+                self.outstanding.fetch_sub(1, Ordering::Relaxed);
 +                let state = match e {
 +                    mpsc::error::TrySendError::Full(_) => "full",
 +                    mpsc::error::TrySendError::Closed(_) => "closed",
@@ -334,22 +302,6 @@ index 000000000..fb1b5e8c0
 +    }
 +
 +    async fn shutdown(&self) -> anyhow::Result<()> {
-+        if let Some(tx) = self.shutdown_tx.lock().take() {
-+            let _ = tx.send(());
-+        }
-+        let Some(mut handle) = self.worker.lock().take() else {
-+            return Ok(());
-+        };
-+        if timeout(Duration::from_secs(5), &mut handle).await.is_err() {
-+            handle.abort();
-+            let abandoned = self.outstanding.load(Ordering::Relaxed);
-+            if abandoned > 0 {
-+                log_counter(&USAGE_FORWARDER_DROPPED_BATCHES_TOTAL, abandoned);
-+            }
-+            tracing::error!(
-+                "usage forwarder shutdown timed out; {abandoned} Insights batches abandoned"
-+            );
-+        }
 +        Ok(())
 +    }
 +}

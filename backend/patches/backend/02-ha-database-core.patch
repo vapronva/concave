@@ -215,10 +215,10 @@ index ee45753a5..d3858dbaa 100644
  
 diff --git a/crates/database/src/database/ha.rs b/crates/database/src/database/ha.rs
 new file mode 100644
-index 000000000..f3d727472
+index 000000000..b5846870d
 --- /dev/null
 +++ b/crates/database/src/database/ha.rs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,280 @@
 +use common::{
 +    knobs::{
 +        DOCUMENT_RETENTION_RATE_LIMIT,
@@ -282,9 +282,15 @@ index 000000000..f3d727472
 +        deployment_name: String,
 +    ) -> anyhow::Result<Self> {
 +        let _load_database_timer = metrics::load_database_timer();
-+        let retention_manager: Arc<dyn RetentionValidator> =
-+            Arc::new(FollowerRetentionManager::new(runtime.clone(), reader.clone()).await?);
 +        let snapshot_ts = new_static_repeatable_recent(reader.as_ref()).await?;
++        let retention_manager: Arc<dyn RetentionValidator> = Arc::new(
++            FollowerRetentionManager::new_with_repeatable_ts(
++                runtime.clone(),
++                reader.clone(),
++                snapshot_ts,
++            )
++            .await?,
++        );
 +        let mut db_snapshot = DatabaseSnapshot::load(
 +            runtime.clone(),
 +            reader.clone(),
@@ -397,12 +403,9 @@ index 000000000..f3d727472
 +            "become_leader called but there is no follower tailer to stop (already promoted or \
 +             not a follower?)",
 +        )?;
-+        let promoted = handle.promote().await?;
-+        let mut snapshot_writer = promoted.writer;
-+        let tailed_ts = promoted.tailed_ts;
++        let mut snapshot_writer = handle.promote().await?;
 +        tracing::info!(
-+            "[promote] tailer stopped; recovered Writer at tailed_ts {tailed_ts}; \
-+             snapshot.latest_ts {}",
++            "[promote] tailer stopped at {}",
 +            self.snapshot_manager.lock().latest_ts(),
 +        );
 +        let idle_ts = new_idle_repeatable_ts(rw_persistence.as_ref(), &self.runtime).await?;
@@ -459,8 +462,13 @@ index 000000000..f3d727472
 +            old_subscriptions
 +        };
 +        old_subscriptions.shutdown();
-+        self.load_indexes_into_memory(BTreeSet::from([SCHEMAS_TABLE.clone()]))
-+            .await?;
++        self.load_indexes_into_memory(
++            bootstrap_system_tables()
++                .iter()
++                .map(|table| table.table_name().clone())
++                .collect(),
++        )
++        .await?;
 +        tracing::info!(
 +            "[promote] Database promoted to leader at ts {idle_ts}; committer + retention running"
 +        );
@@ -493,10 +501,10 @@ index 000000000..f3d727472
 +}
 diff --git a/crates/database/src/follower_tailer.rs b/crates/database/src/follower_tailer.rs
 new file mode 100644
-index 000000000..d18623556
+index 000000000..492a5afb6
 --- /dev/null
 +++ b/crates/database/src/follower_tailer.rs
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,579 @@
 +use std::{
 +    ops::Bound,
 +    sync::Arc,
@@ -529,6 +537,7 @@ index 000000000..d18623556
 +    },
 +    sync::split_rw_lock::Writer,
 +    types::{
++        RepeatableReason,
 +        RepeatableTimestamp,
 +        Timestamp,
 +    },
@@ -551,12 +560,16 @@ index 000000000..d18623556
 +
 +use crate::{
 +    bootstrap_model::defaults::BootstrapTableIds,
-+    persistence_helpers::stream_transactions,
++    persistence_helpers::{
++        stream_transactions,
++        TransactionRevisions,
++    },
 +    search_index_bootstrap::SearchIndexBootstrapWorker,
 +    snapshot_manager::{
 +        Snapshot,
 +        SnapshotManager,
 +    },
++    write_log::PendingWrites,
 +    write_throughput_limiter::WriteVolume,
 +    DatabaseSnapshot,
 +};
@@ -592,7 +605,8 @@ index 000000000..d18623556
 +    let backfill_floor = retention_validator.min_document_snapshot_ts().await?.max(
 +        persistence
 +            .upper_bound()
-+            .sub(*SEARCH_WORKERS_MAX_CHECKPOINT_AGE)?,
++            .sub(*SEARCH_WORKERS_MAX_CHECKPOINT_AGE)
++            .unwrap_or(RepeatableTimestamp::MIN),
 +    );
 +    let indexes = SearchIndexBootstrapWorker::<RT>::bootstrap(
 +        snapshot.index_registry.clone(),
@@ -618,12 +632,9 @@ index 000000000..d18623556
 +    floor.is_some_and(|floor| ts >= floor).then_some(ts)
 +}
 +
-+pub struct PromotedTailerState {
-+    pub writer: Writer<SnapshotManager>,
-+    pub tailed_ts: RepeatableTimestamp,
-+}
-+
-+type PromoteRequest = oneshot::Sender<anyhow::Result<PromotedTailerState>>;
++type PromoteRequest = oneshot::Sender<anyhow::Result<Writer<SnapshotManager>>>;
++type PromoteSignal = Result<PromoteRequest, oneshot::error::RecvError>;
++type PromoteReceiver = Fuse<oneshot::Receiver<PromoteRequest>>;
 +
 +#[derive(Clone)]
 +pub struct FollowerTailerClient {
@@ -683,17 +694,17 @@ index 000000000..d18623556
 +}
 +
 +impl FollowerTailerHandle {
-+    pub async fn promote(self) -> anyhow::Result<PromotedTailerState> {
++    pub async fn promote(self) -> anyhow::Result<Writer<SnapshotManager>> {
 +        let (reply_tx, reply_rx) = oneshot::channel();
 +        self.promote_tx
 +            .send(reply_tx)
 +            .ok()
 +            .context("follower tailer exited before promotion handshake")?;
-+        let state = reply_rx
++        let writer = reply_rx
 +            .await
 +            .context("follower tailer dropped during promotion handshake")??;
 +        self.join.shutdown_and_join().await?;
-+        Ok(state)
++        Ok(writer)
 +    }
 +
 +    pub async fn shutdown(self) -> anyhow::Result<()> {
@@ -759,74 +770,79 @@ index 000000000..d18623556
 +        mut tailed_ts: RepeatableTimestamp,
 +        promote_rx: oneshot::Receiver<PromoteRequest>,
 +    ) {
-+        let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
 +        let mut promote_rx = promote_rx.fuse();
++        let signal = match self.warm_up(&mut tailed_ts, &mut promote_rx).await {
++            Some(signal) => signal,
++            None => {
++                self.tail_until_promoted(&mut tailed_ts, &mut promote_rx)
++                    .await
++            },
++        };
++        self.handle_promote(signal, tailed_ts).await;
++    }
++
++    async fn warm_up(
++        &mut self,
++        tailed_ts: &mut RepeatableTimestamp,
++        promote_rx: &mut PromoteReceiver,
++    ) -> Option<PromoteSignal> {
++        let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
 +        loop {
 +            let bootstrap = tokio::select! {
 +                biased;
-+                reply = &mut promote_rx => {
-+                    self.handle_promote(reply, tailed_ts).await;
-+                    return;
-+                },
-+                bootstrap = self.bootstrap_search_into_snapshot(tailed_ts) => bootstrap,
++                signal = &mut *promote_rx => return Some(signal),
++                bootstrap = self.bootstrap_search_into_snapshot(*tailed_ts) => bootstrap,
 +            };
-+            match bootstrap {
++            let mut error = match bootstrap {
 +                Ok(()) => break,
 +                Err(e) if e.is_out_of_retention() => {
 +                    tracing::warn!(
 +                        "[follower-tailer] bootstrap ts {tailed_ts} out of retention; \
 +                         cold-reloading"
 +                    );
-+                    match self.cold_reload(tailed_ts).await {
++                    match self.cold_reload(*tailed_ts).await {
 +                        Ok(new_ts) => {
-+                            tailed_ts = new_ts;
++                            *tailed_ts = new_ts;
 +                            break;
 +                        },
-+                        Err(e) => {
-+                            let delay = backoff.fail(&mut self.runtime.rng());
-+                            report_error(
-+                                &mut e.context("FollowerLogTailer bootstrap cold reload failed"),
-+                            )
-+                            .await;
-+                            self.healthy.send_replace(self.postgres_reachable().await);
-+                            if let Some(reply) = self.pause(delay, &mut promote_rx, false).await {
-+                                self.handle_promote(reply, tailed_ts).await;
-+                                return;
-+                            }
-+                        },
++                        Err(e) => e.context("FollowerLogTailer bootstrap cold reload failed"),
 +                    }
 +                },
-+                Err(e) => {
-+                    let delay = backoff.fail(&mut self.runtime.rng());
-+                    report_error(&mut e.context("FollowerLogTailer search bootstrap failed")).await;
-+                    tracing::error!(
-+                        "[follower-tailer] search bootstrap failed (attempt {}); retrying in \
-+                         {:.1}s",
-+                        backoff.failures(),
-+                        delay.as_secs_f32(),
-+                    );
-+                    self.healthy.send_replace(self.postgres_reachable().await);
-+                    if let Some(reply) = self.pause(delay, &mut promote_rx, false).await {
-+                        self.handle_promote(reply, tailed_ts).await;
-+                        return;
-+                    }
-+                },
++                Err(e) => e.context("FollowerLogTailer search bootstrap failed"),
++            };
++            let delay = backoff.fail(&mut self.runtime.rng());
++            report_error(&mut error).await;
++            tracing::error!(
++                "[follower-tailer] search bootstrap failed (attempt {}); retrying in {:.1}s",
++                backoff.failures(),
++                delay.as_secs_f32(),
++            );
++            self.healthy.send_replace(self.postgres_reachable().await);
++            if let Some(signal) = self.pause(delay, promote_rx, false).await {
++                return Some(signal);
 +            }
 +        }
-+        self.progress.send_replace(Some(tailed_ts));
++        self.progress.send_replace(Some(*tailed_ts));
 +        self.healthy.send_replace(true);
 +        tracing::info!(
 +            "[follower-tailer] search warm at {tailed_ts}; entering tail loop (poll {:?})",
 +            self.poll_interval,
 +        );
++        None
++    }
++
++    async fn tail_until_promoted(
++        &mut self,
++        tailed_ts: &mut RepeatableTimestamp,
++        promote_rx: &mut PromoteReceiver,
++    ) -> PromoteSignal {
 +        let mut backoff = Backoff::new(INITIAL_BACKOFF, self.options.max_backoff);
 +        let mut deterministic_failures = 0;
 +        loop {
-+            if let Some(reply) = (&mut promote_rx).now_or_never() {
-+                self.handle_promote(reply, tailed_ts).await;
-+                return;
++            if let Some(signal) = (&mut *promote_rx).now_or_never() {
++                return signal;
 +            }
-+            let wait = match self.tail_once(&mut tailed_ts).await {
++            let wait = match self.tail_once(tailed_ts).await {
 +                Ok(()) => {
 +                    backoff.reset();
 +                    deterministic_failures = 0;
@@ -844,9 +860,9 @@ index 000000000..d18623556
 +                        tracing::warn!(
 +                            "[follower-tailer] tail at {tailed_ts} failed; cold-reloading: {e:#}"
 +                        );
-+                        match self.cold_reload(tailed_ts).await {
++                        match self.cold_reload(*tailed_ts).await {
 +                            Ok(new_ts) => {
-+                                tailed_ts = new_ts;
++                                *tailed_ts = new_ts;
 +                                backoff.reset();
 +                                tracing::info!(
 +                                    "[follower-tailer] cold reload complete; resuming tail at \
@@ -886,12 +902,8 @@ index 000000000..d18623556
 +            };
 +            let healthy = backoff.failures() == 0 || self.postgres_reachable().await;
 +            self.healthy.send_replace(healthy);
-+            if let Some(reply) = self
-+                .pause(wait, &mut promote_rx, backoff.failures() == 0)
-+                .await
-+            {
-+                self.handle_promote(reply, tailed_ts).await;
-+                return;
++            if let Some(signal) = self.pause(wait, promote_rx, backoff.failures() == 0).await {
++                return signal;
 +            }
 +        }
 +    }
@@ -907,23 +919,19 @@ index 000000000..d18623556
 +    async fn pause(
 +        &mut self,
 +        delay: Duration,
-+        promote_rx: &mut Fuse<oneshot::Receiver<PromoteRequest>>,
++        promote_rx: &mut PromoteReceiver,
 +        wake_on_demand: bool,
-+    ) -> Option<Result<PromoteRequest, oneshot::error::RecvError>> {
++    ) -> Option<PromoteSignal> {
 +        tokio::select! {
 +            biased;
-+            reply = promote_rx => Some(reply),
++            signal = promote_rx => Some(signal),
 +            _ = self.runtime.wait(delay) => None,
 +            _ = self.demand.changed(), if wake_on_demand => None,
 +        }
 +    }
 +
-+    async fn handle_promote(
-+        mut self,
-+        reply: Result<PromoteRequest, oneshot::error::RecvError>,
-+        mut tailed_ts: RepeatableTimestamp,
-+    ) {
-+        let Ok(reply_tx) = reply else {
++    async fn handle_promote(mut self, signal: PromoteSignal, tailed_ts: RepeatableTimestamp) {
++        let Ok(reply_tx) = signal else {
 +            tracing::info!("[follower-tailer] promote channel closed without request; exiting");
 +            return;
 +        };
@@ -932,31 +940,27 @@ index 000000000..d18623556
 +             doing FINAL fast-forward to high-water",
 +            self.progress.borrow().is_some(),
 +        );
-+        let result: anyhow::Result<RepeatableTimestamp> = async {
-+            let max_ts = DatabaseSnapshot::<RT>::max_ts(self.reader.as_ref()).await?;
-+            if max_ts > *tailed_ts {
-+                let target = RepeatableTimestamp::new_validated(
-+                    max_ts,
-+                    common::types::RepeatableReason::IdleMaxTs,
-+                );
-+                if let Err(e) = self.fast_forward_to(&mut tailed_ts, target).await {
-+                    tracing::warn!(
-+                        "[follower-tailer] FINAL fast-forward failed; cold-reloading: {e:#}"
-+                    );
-+                    tailed_ts = self.cold_reload(target).await?;
-+                }
-+            }
-+            Ok(tailed_ts)
-+        }
-+        .await;
-+        let response = result.map(|tailed_ts| {
++        let response = self.final_fast_forward(tailed_ts).await.map(|tailed_ts| {
 +            tracing::info!("[follower-tailer] FINAL fast-forward complete; tailed_ts {tailed_ts}");
-+            PromotedTailerState {
-+                writer: self.snapshot_writer,
-+                tailed_ts,
-+            }
++            self.snapshot_writer
 +        });
 +        let _ = reply_tx.send(response);
++    }
++
++    async fn final_fast_forward(
++        &mut self,
++        mut tailed_ts: RepeatableTimestamp,
++    ) -> anyhow::Result<RepeatableTimestamp> {
++        let max_ts = DatabaseSnapshot::<RT>::max_ts(self.reader.as_ref()).await?;
++        if max_ts <= *tailed_ts {
++            return Ok(tailed_ts);
++        }
++        let target = RepeatableTimestamp::new_validated(max_ts, RepeatableReason::IdleMaxTs);
++        if let Err(e) = self.fast_forward_to(&mut tailed_ts, target).await {
++            tracing::warn!("[follower-tailer] FINAL fast-forward failed; cold-reloading: {e:#}");
++            return self.cold_reload(target).await;
++        }
++        Ok(tailed_ts)
 +    }
 +
 +    async fn fast_forward_to(
@@ -980,29 +984,17 @@ index 000000000..d18623556
 +        let transactions =
 +            stream_transactions(bootstrap_tables, &repeatable_persistence, range, Order::Asc);
 +        futures::pin_mut!(transactions);
-+        let mut applied_ts = **tailed_ts;
-+        let mut num_txns: u64 = 0;
-+        let mut num_revisions: u64 = 0;
 +        while let Some(txn) = transactions.try_next().await? {
 +            let ts = txn.ts;
-+            num_txns += 1;
-+            num_revisions += txn.revision_pairs.len() as u64;
 +            self.apply_transaction(txn)?;
 +            *tailed_ts = target.prior_ts(ts)?;
 +            self.publish_progress(*tailed_ts);
-+            applied_ts = ts;
 +        }
 +        self.snapshot_writer
 +            .write()
 +            .bump_persisted_max_repeatable_ts(*target)?;
 +        *tailed_ts = target;
 +        self.publish_progress(target);
-+        if num_txns > 0 {
-+            tracing::debug!(
-+                "[follower-tailer] applied {num_txns} txn(s) / {num_revisions} revision(s) up to \
-+                 {applied_ts}; repeatable at {target}"
-+            );
-+        }
 +        Ok(())
 +    }
 +
@@ -1035,7 +1027,7 @@ index 000000000..d18623556
 +            .overwrite_last_snapshot_text_and_vector_indexes(
 +                text_indexes,
 +                vector_indexes,
-+                &mut crate::write_log::PendingWrites::new(),
++                &mut PendingWrites::new(),
 +            );
 +        Ok(())
 +    }
@@ -1049,28 +1041,23 @@ index 000000000..d18623556
 +        self.fast_forward_to(tailed_ts, target).await
 +    }
 +
-+    fn apply_transaction(
-+        &mut self,
-+        txn: crate::persistence_helpers::TransactionRevisions,
-+    ) -> anyhow::Result<()> {
++    fn apply_transaction(&mut self, txn: TransactionRevisions) -> anyhow::Result<()> {
 +        let ts = txn.ts;
 +        let mut new_snapshot = self.snapshot_writer.read().latest_snapshot();
 +        for rp in txn.revision_pairs {
-+            let tablet_id = rp.id.table();
-+            let table_number = new_snapshot.table_mapping().tablet_number(tablet_id)?;
-+            let id = rp.id.to_resolved(table_number);
++            let table_number = new_snapshot.table_mapping().tablet_number(rp.id.table())?;
 +            let update = DocumentUpdateWithPrevTs {
-+                id,
++                id: rp.id.to_resolved(table_number),
 +                old_document: rp
 +                    .prev_rev
-+                    .as_ref()
-+                    .and_then(|prev| prev.document.clone().map(|document| (document, prev.ts))),
-+                new_document: rp.document().cloned(),
++                    .and_then(|prev| prev.document.map(|document| (document, prev.ts))),
++                new_document: rp.rev.document,
 +            };
 +            new_snapshot.update(&update, ts)?;
 +        }
-+        let mut snapshot_manager = self.snapshot_writer.write();
-+        snapshot_manager.push(ts, new_snapshot, WriteVolume::default());
++        self.snapshot_writer
++            .write()
++            .push(ts, new_snapshot, WriteVolume::default());
 +        Ok(())
 +    }
 +
@@ -1121,7 +1108,7 @@ index 566a086f9..6f6b5deed 100644
      DatabaseIndexSnapshotCache,
      TimestampedIndexCache,
 diff --git a/crates/database/src/search_index_bootstrap.rs b/crates/database/src/search_index_bootstrap.rs
-index edfbddabe..549948e92 100644
+index edfbddabe..c953b69d3 100644
 --- a/crates/database/src/search_index_bootstrap.rs
 +++ b/crates/database/src/search_index_bootstrap.rs
 @@ -74,6 +74,7 @@ use vector::{
@@ -1157,7 +1144,7 @@ index edfbddabe..549948e92 100644
                      };
                      let vector_index_bootstrap_data = VectorIndexBootstrapData {
                          index_id: index_id.internal_id().into(),
-@@ -161,15 +171,24 @@ impl IndexesToBootstrap {
+@@ -161,15 +171,20 @@ impl IndexesToBootstrap {
                      on_disk_state,
                  } => {
                      let text_index = match on_disk_state {
@@ -1172,20 +1159,16 @@ index edfbddabe..549948e92 100644
                              // memory index contains all revisions `>=
                              // persistence.upper_bound().succ()?`.
 +                            let memory_start =
-+                                match backfill_resume_ts(&backfill_state.cursor, backfill_floor) {
-+                                    Some(ts) => {
-+                                        oldest_index_ts = min(oldest_index_ts, ts);
-+                                        ts
-+                                    },
-+                                    None => *upper_bound,
-+                                };
++                                backfill_resume_ts(&backfill_state.cursor, backfill_floor)
++                                    .unwrap_or(*upper_bound);
++                            oldest_index_ts = min(oldest_index_ts, memory_start);
                              let memory_index = MemoryTextIndex::new(WriteTimestamp::Committed(
 -                                upper_bound.succ()?,
 +                                memory_start.succ()?,
                              ));
                              TextIndex::Backfilling { memory_index }
                          },
-@@ -495,7 +514,14 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
+@@ -495,7 +510,14 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
      }
  
      async fn run(&mut self) -> anyhow::Result<()> {
@@ -1201,7 +1184,7 @@ index edfbddabe..549948e92 100644
          let pause_client = self.runtime.pause_client();
          pause_client.wait(FINISHED_BOOTSTRAP_UPDATES).await;
          self.committer_client
-@@ -506,18 +532,21 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
+@@ -506,18 +528,21 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
              .await
      }
  
@@ -1231,7 +1214,7 @@ index edfbddabe..549948e92 100644
              .map(move |index| {
                  let registry = registry.clone();
                  let table_mapping = table_mapping.clone();
-@@ -536,9 +565,10 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
+@@ -536,9 +561,10 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
          let indexes_with_fast_forward_ts =
              try_join_buffer_unordered("get_index_futs", get_index_futs).await?;
          let indexes_to_bootstrap = IndexesToBootstrap::create(
@@ -1258,10 +1241,10 @@ index 707ee3266..72f59a638 100644
                      {
                          // Table deletion.
 diff --git a/crates/database/src/table_summary.rs b/crates/database/src/table_summary.rs
-index b0a79cb8a..d69ae1f54 100644
+index b0a79cb8a..9abd87cef 100644
 --- a/crates/database/src/table_summary.rs
 +++ b/crates/database/src/table_summary.rs
-@@ -575,7 +575,22 @@ pub async fn bootstrap<RT: Runtime>(
+@@ -575,7 +575,19 @@ pub async fn bootstrap<RT: Runtime>(
          BootstrapKind::FromScratch => None,
          BootstrapKind::FromCheckpoint => TableSummarySnapshot::load(persistence.as_ref()).await?,
      };
@@ -1277,14 +1260,11 @@ index b0a79cb8a..d69ae1f54 100644
 +        stored_snapshot
 +    };
      let recent_ts = new_static_repeatable_recent(persistence.as_ref()).await?;
-+    let recent_ts = match stored_snapshot {
-+        Some(_) => recent_ts,
-+        None => cmp::min(recent_ts, target_ts),
-+    };
++    let recent_ts = stored_snapshot.as_ref().map_or(target_ts, |_| recent_ts);
      let (table_mapping, _, index_registry, ..) =
          DatabaseSnapshot::<RT>::load_table_and_index_metadata(
              &RepeatablePersistence::new(
-@@ -632,7 +647,10 @@ pub async fn bootstrap<RT: Runtime>(
+@@ -632,7 +644,10 @@ pub async fn bootstrap<RT: Runtime>(
      futures::pin_mut!(transaction_stream);
  
      let mut num_added = 0;

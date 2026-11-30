@@ -28,10 +28,10 @@ index 187d304ee..9972905d9 100644
      }
 diff --git a/crates/postgres/src/ha.rs b/crates/postgres/src/ha.rs
 new file mode 100644
-index 000000000..9f4867db2
+index 000000000..608e60dce
 --- /dev/null
 +++ b/crates/postgres/src/ha.rs
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,123 @@
 +use common::errors::database_operational_error;
 +
 +use super::*;
@@ -62,6 +62,13 @@ index 000000000..9f4867db2
 +            Self::check_newly_created(&client, options.multitenant, &options.instance_name).await?;
 +        Ok(!newly_created)
 +    }
++
++    pub fn is_unreachable_error(e: &anyhow::Error) -> bool {
++        e.downcast_ref::<tokio_postgres::Error>().is_some_and(|pg| {
++            pg.code()
++                .is_none_or(|c| matches!(c.code().get(..2), Some("08" | "53" | "57")))
++        })
++    }
 +}
 +
 +impl Lease {
@@ -78,11 +85,7 @@ index 000000000..9f4867db2
 +
 +    pub(super) async fn lease_held(&self) -> anyhow::Result<bool> {
 +        self.probe_lease_row().await.map_err(|e| {
-+            let unreachable = e.downcast_ref::<tokio_postgres::Error>().is_some_and(|pg| {
-+                pg.code()
-+                    .is_none_or(|c| matches!(c.code().get(..2), Some("08" | "53" | "57")))
-+            });
-+            if unreachable {
++            if PostgresPersistence::is_unreachable_error(&e) {
 +                database_operational_error(e)
 +            } else {
 +                e
@@ -132,7 +135,7 @@ index 000000000..9f4867db2
 +                params.push(Param::Text(instance_name.clone()));
 +            }
 +            let ((), _, rows, ()) = futures::try_join!(
-+                client.batch_execute("BEGIN"),
++                client.batch_execute("BEGIN; SET LOCAL lock_timeout = '10s'"),
 +                client.execute(&lock, &[]),
 +                async {
 +                    client

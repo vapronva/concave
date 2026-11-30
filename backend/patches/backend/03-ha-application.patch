@@ -1,5 +1,5 @@
 diff --git a/crates/application/src/cron_jobs/mod.rs b/crates/application/src/cron_jobs/mod.rs
-index 982a61b8e..14a073fc8 100644
+index 982a61b8e..2ee3078ad 100644
 --- a/crates/application/src/cron_jobs/mod.rs
 +++ b/crates/application/src/cron_jobs/mod.rs
 @@ -96,6 +96,7 @@ use crate::{
@@ -16,16 +16,16 @@ index 982a61b8e..14a073fc8 100644
                      )
 -                    .await?;
 +                    .await;
-+                let completion = self.requeue(completion, &job, &updated_job).await?;
++                let completion = self.requeue(completion, &updated_job).await?;
                  let execution_time_f64 = completion.execution_time.as_secs_f64();
                  let truncated_log_lines = self.truncate_log_lines(completion.log_lines.clone());
  
 diff --git a/crates/application/src/cron_jobs/rejected.rs b/crates/application/src/cron_jobs/rejected.rs
 new file mode 100644
-index 000000000..e78766da9
+index 000000000..1391162c1
 --- /dev/null
 +++ b/crates/application/src/cron_jobs/rejected.rs
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,46 @@
 +use super::*;
 +use crate::function_log::ActionCompletion;
 +
@@ -33,19 +33,18 @@ index 000000000..e78766da9
 +    pub(super) async fn requeue(
 +        &self,
 +        completion: anyhow::Result<ActionCompletion>,
-+        job: &CronJob,
 +        updated_job: &CronJob,
 +    ) -> anyhow::Result<ActionCompletion> {
-+        let error = match completion {
-+            Ok(completion) => return Ok(completion),
-+            Err(error) => error,
++        let Err(error) = completion else {
++            return completion;
 +        };
 +        if error.is_rejected_before_execution() {
 +            let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
-+            while let Err(mut err) = self.reset_rejected(job, updated_job).await {
++            while let Err(mut err) = self.reset_rejected(updated_job).await {
 +                let delay = backoff.fail(&mut self.rt.rng());
 +                tracing::error!(
-+                    "[concave] failed to requeue a rejected action, sleeping {delay:?}"
++                    "[concave] failed to requeue cron {}, sleeping {delay:?}",
++                    updated_job.name
 +                );
 +                report_error(&mut err).await;
 +                self.rt.wait(delay).await;
@@ -54,15 +53,20 @@ index 000000000..e78766da9
 +        Err(error)
 +    }
 +
-+    async fn reset_rejected(&self, job: &CronJob, updated_job: &CronJob) -> anyhow::Result<()> {
-+        let Some(mut tx) = self
-+            .new_transaction_for_job_state(updated_job, FunctionUsageTracker::new())
-+            .await?
-+        else {
++    async fn reset_rejected(&self, updated_job: &CronJob) -> anyhow::Result<()> {
++        let mut tx = self.database.begin(Identity::Unknown(None)).await?;
++        let mut model = CronModel::new(&mut tx, updated_job.component);
++        let Some(current) = model.get(updated_job.id).await? else {
 +            return Ok(());
 +        };
-+        CronModel::new(&mut tx, job.component)
-+            .update_job_state(job.cron_next_run())
++        if current.state != updated_job.state {
++            return Ok(());
++        }
++        model
++            .update_job_state(CronNextRun {
++                state: CronJobState::Pending,
++                ..current.cron_next_run()
++            })
 +            .await?;
 +        self.database.commit(tx, "cron_action_rejected").await?;
 +        Ok(())
@@ -140,10 +144,10 @@ index 33922824f..08fba08dd 100644
                      Err(e) => ScheduledJobState::Failed(e.to_string()),
 diff --git a/crates/application/src/scheduled_jobs/rejected.rs b/crates/application/src/scheduled_jobs/rejected.rs
 new file mode 100644
-index 000000000..67fd6e721
+index 000000000..1277193fc
 --- /dev/null
 +++ b/crates/application/src/scheduled_jobs/rejected.rs
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,48 @@
 +use super::*;
 +use crate::function_log::ActionCompletion;
 +
@@ -154,9 +158,8 @@ index 000000000..67fd6e721
 +        job_id: ResolvedDocumentId,
 +        updated_job: &ScheduledJobMetadata,
 +    ) -> anyhow::Result<ActionCompletion> {
-+        let error = match completion {
-+            Ok(completion) => return Ok(completion),
-+            Err(error) => error,
++        let Err(error) = completion else {
++            return completion;
 +        };
 +        if error.is_rejected_before_execution() {
 +            let mut backoff =
@@ -164,7 +167,7 @@ index 000000000..67fd6e721
 +            while let Err(mut err) = self.reset_rejected(job_id, updated_job).await {
 +                let delay = backoff.fail(&mut self.rt.rng());
 +                tracing::error!(
-+                    "[concave] failed to requeue a rejected action, sleeping {delay:?}"
++                    "[concave] failed to requeue scheduled job {job_id}, sleeping {delay:?}"
 +                );
 +                report_error(&mut err).await;
 +                self.rt.wait(delay).await;

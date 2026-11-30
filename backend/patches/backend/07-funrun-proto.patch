@@ -206,10 +206,10 @@ index 000000000..fff60d6bf
 +}
 diff --git a/crates/pb/src/funrun_status.rs b/crates/pb/src/funrun_status.rs
 new file mode 100644
-index 000000000..896635392
+index 000000000..707afd084
 --- /dev/null
 +++ b/crates/pb/src/funrun_status.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,117 @@
 +use std::error::Error as _;
 +
 +use anyhow::Context;
@@ -232,18 +232,16 @@ index 000000000..896635392
 +        .transpose()
 +}
 +
++fn sources(status: &tonic::Status) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
++    std::iter::successors(status.source(), |&error| error.source())
++}
++
 +fn has_connection_reset_source(status: &tonic::Status) -> bool {
-+    let mut source = status.source();
-+    while let Some(error) = source {
-+        if error
++    sources(status).any(|error| {
++        error
 +            .downcast_ref::<std::io::Error>()
 +            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
-+        {
-+            return true;
-+        }
-+        source = error.source();
-+    }
-+    false
++    })
 +}
 +
 +pub fn status_error_metadata(status: &tonic::Status) -> Option<ErrorMetadata> {
@@ -256,12 +254,7 @@ index 000000000..896635392
 +        Ok(metadata) => (metadata, None),
 +        Err(error) => (None, Some(error)),
 +    };
-+    let mut source_chain = String::new();
-+    let mut source = status.source();
-+    while let Some(s) = source {
-+        source_chain.push_str(&format!(": {s}"));
-+        source = s.source();
-+    }
++    let mut source_chain: String = sources(&status).map(|error| format!(": {error}")).collect();
 +    if let Some(error) = details_error {
 +        source_chain.push_str(&format!("; undecodable status details: {error:#}"));
 +    }
