@@ -170,6 +170,7 @@ func (t *tracker) newReverseProxy(u *url.URL) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(u)
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 			pr.SetXForwarded()
 			if proto := pr.In.Header.Get("X-Forwarded-Proto"); proto != "" {
@@ -560,9 +561,9 @@ func startTracker(
 }
 
 func (t *tracker) resolveLoop(ctx context.Context) {
+	t.resolveWithTimeout(ctx)
 	tick := time.NewTicker(t.pollInterval())
 	defer tick.Stop()
-	t.resolveWithTimeout(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -577,7 +578,7 @@ func (t *tracker) resolveLoop(ctx context.Context) {
 }
 
 func (t *tracker) pollInterval() time.Duration {
-	if t.streamGate.down.Load() {
+	if t.streamGate.down.Load() || t.pollGate.down.Load() {
 		return fastResolveInterval
 	}
 	return resolveInterval

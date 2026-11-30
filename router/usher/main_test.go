@@ -295,11 +295,12 @@ func TestServeHTTP_NoLeaderReturns503WithRetryAfter(t *testing.T) {
 
 func TestServeHTTP_ForwardsPublicRequestMetadata(t *testing.T) {
 	t.Parallel()
-	var gotProto, gotHost, gotXFF string
+	var gotProto, gotHost, gotXFF, gotQuery string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotProto = r.Header.Get("X-Forwarded-Proto")
 		gotHost = r.Header.Get("X-Forwarded-Host")
 		gotXFF = r.Header.Get("X-Forwarded-For")
+		gotQuery = r.URL.RawQuery
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -307,7 +308,7 @@ func TestServeHTTP_ForwardsPublicRequestMetadata(t *testing.T) {
 	if !tr.setLeader(upstream.URL) {
 		t.Fatal("setLeader should install proxy")
 	}
-	fromEdge := httptest.NewRequest(http.MethodGet, "http://api.example/api/query", nil)
+	fromEdge := httptest.NewRequest(http.MethodGet, "http://api.example/api/query?tag=red;blue&sort=name", nil)
 	fromEdge.RemoteAddr = "192.0.2.10:4567"
 	fromEdge.Host = "api.example"
 	fromEdge.Header.Set("X-Forwarded-For", "203.0.113.7")
@@ -318,6 +319,9 @@ func TestServeHTTP_ForwardsPublicRequestMetadata(t *testing.T) {
 	}
 	if gotProto != "https" || gotHost != "api.example" {
 		t.Fatalf("forwarded proto/host = %q/%q want https/api.example", gotProto, gotHost)
+	}
+	if gotQuery != "tag=red;blue&sort=name" {
+		t.Fatalf("query=%q want the client's raw query, semicolon included", gotQuery)
 	}
 	bare := httptest.NewRequest(http.MethodGet, "http://api.example/api/query", nil)
 	bare.RemoteAddr = "192.0.2.11:4567"
