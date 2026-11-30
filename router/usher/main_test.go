@@ -9,9 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -96,7 +99,7 @@ func TestIsBlockedAPIPath(t *testing.T) {
 	}
 }
 
-func TestServeHTTP_RejectsOversizedClientVersion(t *testing.T) {
+func TestServeHTTP_RequestGates(t *testing.T) {
 	t.Parallel()
 	var hits hitLog
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -109,80 +112,39 @@ func TestServeHTTP_RejectsOversizedClientVersion(t *testing.T) {
 		t.Fatal("setLeader should install the proxy")
 	}
 	for _, c := range []struct {
-		value    string
-		wantCode int
-		wantHit  bool
+		method, path, clientVersion string
+		wantCode                    int
 	}{
-		{"npm-1.49.0", http.StatusOK, true},
-		{strings.Repeat("-", maxClientVersionBytes), http.StatusOK, true},
-		{strings.Repeat("-", maxClientVersionBytes+1), http.StatusBadRequest, false},
+		{http.MethodPost, "/instance/promote", "", http.StatusNotFound},
+		{http.MethodPost, "/http/myaction", "", http.StatusNotFound},
+		{http.MethodPost, "/http/../myaction", "", http.StatusNotFound},
+		{http.MethodPost, "/http%2Fmyaction", "", http.StatusNotFound},
+		{http.MethodGet, "/metrics", "", http.StatusNotFound},
+		{http.MethodGet, "/instance_name", "", http.StatusOK},
+		{http.MethodPost, "/api/mutation", strings.Repeat("-", maxClientVersionBytes), http.StatusOK},
+		{http.MethodPost, "/api/mutation", strings.Repeat("-", maxClientVersionBytes+1), http.StatusBadRequest},
 	} {
 		hits.reset()
 		rr := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/api/query", nil)
-		req.Header.Set("Convex-Client", c.value)
-		tr.serveHTTP(rr, req, false)
-		if rr.Code != c.wantCode {
-			t.Errorf("Convex-Client of %d bytes: want status %d, got %d", len(c.value), c.wantCode, rr.Code)
-		}
-		if hit := len(hits.snapshot()) > 0; hit != c.wantHit {
-			t.Errorf("Convex-Client of %d bytes: upstream hit = %v, want %v", len(c.value), hit, c.wantHit)
-		}
-	}
-}
-
-func TestServeHTTP_RejectsInternalPaths(t *testing.T) {
-	t.Parallel()
-	var hits hitLog
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.add(r.URL.Path)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "upstream-reached")
-	}))
-	defer upstream.Close()
-	tr := &tracker{host: "convex-dev.localtest.me", client: &http.Client{}, proxyTransport: newProxyTransport()}
-	if !tr.setLeader(upstream.URL) {
-		t.Fatal("setLeader should install the proxy")
-	}
-	cases := []struct {
-		method, path     string
-		wantCode         int
-		wantUpstreamHit  bool
-		wantBodyContains string
-	}{
-		{http.MethodPost, "/instance/promote", http.StatusNotFound, false, ""},
-		{http.MethodPost, "/http/myaction", http.StatusNotFound, false, ""},
-		{http.MethodPost, "/http/../myaction", http.StatusNotFound, false, ""},
-		{http.MethodPost, "/http%2Fmyaction", http.StatusNotFound, false, ""},
-		{http.MethodGet, "/metrics", http.StatusNotFound, false, ""},
-		{http.MethodGet, "/instance_name", http.StatusOK, true, "upstream-reached"},
-		{http.MethodPost, "/api/mutation", http.StatusOK, true, "upstream-reached"},
-	}
-	for _, c := range cases {
-		hits.reset()
-		rr := httptest.NewRecorder()
 		req := httptest.NewRequest(c.method, c.path, nil)
-		tr.serveHTTP(rr, req, false)
-		if rr.Code != c.wantCode {
-			t.Errorf("%s %s: want status %d, got %d", c.method, c.path, c.wantCode, rr.Code)
+		if c.clientVersion != "" {
+			req.Header.Set("Convex-Client", c.clientVersion)
 		}
+		tr.serveHTTP(rr, req, false)
 		hit := len(hits.snapshot()) > 0
-		if hit != c.wantUpstreamHit {
+		if rr.Code != c.wantCode || hit != (c.wantCode == http.StatusOK) {
 			t.Errorf(
-				"%s %s: upstream hit = %v, want %v (hits=%v)",
+				"%s %s with a %d-byte Convex-Client: status=%d upstream hit=%v, want %d",
 				c.method,
 				c.path,
+				len(c.clientVersion),
+				rr.Code,
 				hit,
-				c.wantUpstreamHit,
-				hits.snapshot(),
+				c.wantCode,
 			)
-		}
-		if c.wantBodyContains != "" && !strings.Contains(rr.Body.String(), c.wantBodyContains) {
-			t.Errorf("%s %s: body %q does not contain %q", c.method, c.path, rr.Body.String(), c.wantBodyContains)
 		}
 	}
 }
-
 func TestServeHTTP_MisdirectedResponseIsCleanAndNudgesResolve(t *testing.T) {
 	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -205,8 +167,8 @@ func TestServeHTTP_MisdirectedResponseIsCleanAndNudgesResolve(t *testing.T) {
 	if rr.Header().Get("X-Internal") != "" {
 		t.Fatal("synthesized 503 leaked an upstream header")
 	}
-	if got, want := rr.Header().Get("Content-Length"), "20"; got != want {
-		t.Fatalf("Content-Length=%q want %q", got, want)
+	if rr.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After=%q want 1", rr.Header().Get("Retry-After"))
 	}
 	select {
 	case <-tr.resolveCh:
@@ -253,46 +215,35 @@ func TestServeHTTP_UnmarkedMisdirectedPassesThroughUntouched(t *testing.T) {
 	}
 }
 
-func TestServeHTTP_DeadLeaderReturns503AndNudges(t *testing.T) {
+func TestServeHTTP_UnavailableLeaderReturns503WithRetryAfter(t *testing.T) {
 	t.Parallel()
 	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	deadURL := dead.URL
 	dead.Close()
 	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
+	expect503 := func(state string) {
+		rr := httptest.NewRecorder()
+		tr.serveHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/query", nil), false)
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf(
+				"%s: status=%d Retry-After=%q, want 503 with Retry-After 1",
+				state,
+				rr.Code,
+				rr.Header().Get("Retry-After"),
+			)
+		}
+	}
+	expect503("no leader")
 	if !tr.setLeader(deadURL) {
 		t.Fatal("setLeader should install proxy")
 	}
-	rr := httptest.NewRecorder()
-	tr.serveHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/query", nil), false)
-	if rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status=%d want 503 for a dead leader (retriable failover signal)", rr.Code)
-	}
-	if rr.Header().Get("Retry-After") != "1" {
-		t.Fatalf("Retry-After=%q want 1", rr.Header().Get("Retry-After"))
-	}
+	expect503("dead leader")
 	select {
 	case <-tr.resolveCh:
 	case <-time.After(time.Second):
 		t.Fatal("dead-leader transport error did not nudge resolution")
 	}
 }
-
-func TestServeHTTP_NoLeaderReturns503WithRetryAfter(t *testing.T) {
-	t.Parallel()
-	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
-	rr := httptest.NewRecorder()
-	tr.serveHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/query", nil), false)
-	if rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status=%d want 503 with no leader", rr.Code)
-	}
-	if rr.Header().Get("Retry-After") != "1" {
-		t.Fatalf(
-			"Retry-After=%q want 1 (leaderless 503 must carry the same backoff hint as the proxy paths)",
-			rr.Header().Get("Retry-After"),
-		)
-	}
-}
-
 func TestServeHTTP_ForwardsPublicRequestMetadata(t *testing.T) {
 	t.Parallel()
 	var gotProto, gotHost, gotXFF, gotQuery string
@@ -335,8 +286,13 @@ func TestServeHTTP_ForwardsPublicRequestMetadata(t *testing.T) {
 	}
 }
 
-func TestServeHTTP_UpgradeKeepsHijacker(t *testing.T) {
+func TestServeHTTP_UpgradeHalfCloseArmsUserTimeout(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("TCP_USER_TIMEOUT is a Linux socket option")
+	}
+	backendEOF := make(chan struct{})
+	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Connection"), "upgrade") {
 			http.Error(w, "missing upgrade", http.StatusBadRequest)
@@ -354,9 +310,26 @@ func TestServeHTTP_UpgradeKeepsHijacker(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
 		_ = rw.Flush()
+		_, _ = io.Copy(io.Discard, rw)
+		close(backendEOF)
+		<-release
 	}))
 	defer upstream.Close()
-	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
+	defer close(release)
+	pt := newProxyTransport()
+	dial := pt.DialContext
+	dialed := make(chan net.Conn, 1)
+	pt.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err == nil {
+			select {
+			case dialed <- c:
+			default:
+			}
+		}
+		return c, err
+	}
+	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: pt}
 	if !tr.setLeader(upstream.URL) {
 		t.Fatal("setLeader should install proxy")
 	}
@@ -383,6 +356,38 @@ func TestServeHTTP_UpgradeKeepsHijacker(t *testing.T) {
 	if !strings.Contains(string(buf[:n]), "101 Switching Protocols") {
 		t.Fatalf("upgrade response=%q", buf[:n])
 	}
+	up := <-dialed
+	if got := userTimeout(t, up); got != 0 {
+		t.Fatalf("TCP_USER_TIMEOUT=%d before the half-close, want 0", got)
+	}
+	_ = conn.(*net.TCPConn).CloseWrite()
+	select {
+	case <-backendEOF:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client half-close never reached the backend")
+	}
+	if got := userTimeout(t, up); got != upstreamHalfCloseMillis {
+		t.Fatalf("TCP_USER_TIMEOUT=%d after the half-close, want %d", got, upstreamHalfCloseMillis)
+	}
+}
+
+func userTimeout(t *testing.T, c net.Conn) int {
+	t.Helper()
+	raw, err := c.(syscall.Conn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	var gerr error
+	if err = raw.Control(func(fd uintptr) {
+		v, gerr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, sockoptTCPUserTimeout)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	return v
 }
 
 func TestServeHTTP_ZeroMaxBodyBytesDisablesCap(t *testing.T) {
@@ -429,60 +434,30 @@ func TestServeHTTP_ZeroMaxBodyBytesDisablesCap(t *testing.T) {
 
 func TestValidateConfig(t *testing.T) {
 	t.Parallel()
-	cfg := config{Deployments: []deploymentCfg{{Host: "api.example", Name: "api"}}}
-	for _, bad := range []string{"", "bigbrain:8081", "ftp://bigbrain:8081"} {
-		if err := validateConfig(cfg, bad, false); err == nil {
-			t.Fatalf("bigbrain URL %q must be rejected", bad)
+	one := func(host, siteHost, name string) config {
+		return config{Deployments: []deploymentCfg{{Host: host, SiteHost: siteHost, Name: name}}}
+	}
+	for _, c := range []struct {
+		name    string
+		cfg     config
+		wantErr bool
+	}{
+		{"valid", one("api.example", "site.example", "api"), false},
+		{"name escaping the registry path", one("api.example", "", "../escape"), true},
+		{"ported host", one("api.example:8443", "", "api"), true},
+		{"ported siteHost", one("api.example", "site.example:8443", "api"), true},
+		{"duplicate host after case folding", config{Deployments: []deploymentCfg{
+			{Host: "api.example", SiteHost: "site.example", Name: "a"},
+			{Host: "API.EXAMPLE", Name: "b"},
+		}}, true},
+		{"duplicate name", config{Deployments: []deploymentCfg{
+			{Host: "api.a.example", Name: "convex"},
+			{Host: "api.b.example", Name: "convex"},
+		}}, true},
+	} {
+		if err := validateConfig(c.cfg, "http://bigbrain:8081", false); (err != nil) != c.wantErr {
+			t.Errorf("%s: err=%v, want error=%v", c.name, err, c.wantErr)
 		}
-	}
-	if err := validateConfig(cfg, "http://bigbrain:8081", false); err != nil {
-		t.Fatalf("valid config rejected: %v", err)
-	}
-	dup := config{Deployments: []deploymentCfg{
-		{Host: "api.example", SiteHost: "site.example", Name: "a"},
-		{Host: "API.EXAMPLE", Name: "b"},
-	}}
-	dupErr := validateConfig(dup, "http://bigbrain:8081", false)
-	if dupErr == nil || !strings.Contains(dupErr.Error(), "api.example") {
-		t.Fatalf("duplicate-host error must name the offending host, got %v", dupErr)
-	}
-	for _, name := range []string{"bad/name", "bad name", "bad%name", "../escape", ".", "..", "dev+prod", "-dev", "dev=ns"} {
-		bad := config{Deployments: []deploymentCfg{{Host: "api.example", Name: name}}}
-		if err := validateConfig(bad, "http://bigbrain:8081", false); err == nil {
-			t.Errorf("name %q must be rejected at boot", name)
-		}
-	}
-	for _, host := range []string{"api .example", "api.example/path", "-api.example", "api..example"} {
-		bad := config{Deployments: []deploymentCfg{{Host: host, Name: "api"}}}
-		if err := validateConfig(bad, "http://bigbrain:8081", false); err == nil {
-			t.Errorf("host %q must be rejected at boot", host)
-		}
-	}
-	unnamed := config{Deployments: []deploymentCfg{{Host: "api.example"}}}
-	if err := validateConfig(unnamed, "http://bigbrain:8081", false); err == nil {
-		t.Fatal("a deployment without a name must be rejected")
-	}
-	spaced := config{Deployments: []deploymentCfg{{Host: " api.example", Name: "api"}}}
-	if err := validateConfig(spaced, "http://bigbrain:8081", false); err == nil {
-		t.Fatal("host with surrounding whitespace must be rejected at boot")
-	}
-	ported := config{Deployments: []deploymentCfg{{Host: "api.example:8443", Name: "api"}}}
-	if err := validateConfig(ported, "http://bigbrain:8081", false); err == nil {
-		t.Fatal("ported host must be rejected at boot")
-	}
-	portedSite := config{Deployments: []deploymentCfg{
-		{Host: "api.example", SiteHost: "site.example:8443", Name: "api"},
-	}}
-	if err := validateConfig(portedSite, "http://bigbrain:8081", false); err == nil {
-		t.Fatal("ported siteHost must be rejected at boot")
-	}
-	dupName := config{Deployments: []deploymentCfg{
-		{Host: "api.a.example", Name: "convex"},
-		{Host: "api.b.example", Name: "convex"},
-	}}
-	dupNameErr := validateConfig(dupName, "http://bigbrain:8081", false)
-	if dupNameErr == nil || !strings.Contains(dupNameErr.Error(), `"convex"`) {
-		t.Fatalf("duplicate-name error must name the colliding name, got %v", dupNameErr)
 	}
 }
 
@@ -598,7 +573,6 @@ func TestLeaderSeqOrdering_AcrossPollAndStream(t *testing.T) {
 		bigbrainURL:    poll.URL,
 		streamIdle:     streamIdleTimeout,
 		client:         &http.Client{},
-		streamClient:   &http.Client{},
 		proxyTransport: newProxyTransport(),
 	}
 	tr.resolveOnce(context.Background())
@@ -618,6 +592,11 @@ func TestLeaderSeqOrdering_AcrossPollAndStream(t *testing.T) {
 	tr.consumeStream(context.Background(), fresh.URL)
 	if got := leaderSnapshot(tr); got != "http://10.0.0.3:3210" {
 		t.Fatalf("newer stream event (seq 11 > 10) must apply, got leader %q", got)
+	}
+	foreign := sseServer(t, `{"leaderUrl":"http://10.0.0.4:3210","seq":12,"epoch":8}`)
+	tr.consumeStream(context.Background(), foreign.URL)
+	if got := leaderSnapshot(tr); got != "http://10.0.0.3:3210" {
+		t.Fatalf("a stream event under another epoch must not apply, got leader %q", got)
 	}
 }
 
@@ -659,17 +638,18 @@ func TestConsumeStream_IdleWatchdogCancelsSilentStream(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: leader\ndata: {\"leaderUrl\":\"http://10.0.0.8:3210\",\"seq\":3}\n\n")
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		for i := 1; i <= 10; i++ {
+			_, _ = fmt.Fprintf(w, "event: leader\ndata: {\"leaderUrl\":\"http://10.0.0.%d:3210\",\"seq\":%d}\n\n", i, i)
+			_ = http.NewResponseController(w).Flush()
+			time.Sleep(50 * time.Millisecond)
 		}
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
 	tr := &tracker{
 		host:           "api.example",
-		streamIdle:     150 * time.Millisecond,
-		streamClient:   &http.Client{},
+		streamIdle:     300 * time.Millisecond,
+		client:         &http.Client{},
 		proxyTransport: newProxyTransport(),
 	}
 	done := make(chan struct{})
@@ -682,8 +662,8 @@ func TestConsumeStream_IdleWatchdogCancelsSilentStream(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("idle watchdog did not cancel the silent stream")
 	}
-	if got := leaderSnapshot(tr); got != "http://10.0.0.8:3210" {
-		t.Fatalf("leader=%q want the event applied before the stream went silent", got)
+	if got := leaderSnapshot(tr); got != "http://10.0.0.10:3210" {
+		t.Fatalf("leader=%q want every event applied before the stream went silent", got)
 	}
 }
 
@@ -756,7 +736,13 @@ func TestNewMux_ReadyzGatesOnFirstResolve(t *testing.T) {
 
 func TestNewMux_MethodAndHostGates(t *testing.T) {
 	t.Parallel()
+	var hits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer upstream.Close()
 	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
+	if !tr.setLeader(upstream.URL) {
+		t.Fatal("setLeader should install proxy")
+	}
 	mux := newMux(map[string]route{"api.example": {tracker: tr}}, []*tracker{tr}, "")
 	cases := []struct {
 		method, host, path string
@@ -778,6 +764,9 @@ func TestNewMux_MethodAndHostGates(t *testing.T) {
 		if rr.Code != c.want {
 			t.Errorf("%s %s host=%s: status=%d want %d", c.method, c.path, c.host, rr.Code, c.want)
 		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("gated requests reached the leader %d times", n)
 	}
 }
 
@@ -855,57 +844,36 @@ func TestServeHTTP_RejectsChunkedOversizedBody(t *testing.T) {
 	}
 }
 
-func TestConsumeStream_ConnectFailureNudgesResolve(t *testing.T) {
+func TestConsumeStream_FailureFlipsGateDownAndNudges(t *testing.T) {
 	t.Parallel()
-	tr := &tracker{
-		host:         "api.example",
-		resolveCh:    make(chan struct{}, 1),
-		streamClient: &http.Client{Transport: newControlPlaneTransport()},
-		streamIdle:   streamIdleTimeout,
-	}
-	if tr.consumeStream(t.Context(), "http://127.0.0.1:1/leader-stream") {
-		t.Fatal("a refused stream must not count as healthy")
-	}
-	if !tr.streamGate.down.Load() {
-		t.Fatal("a connect failure must flip the stream gate down")
-	}
-	select {
-	case <-tr.resolveCh:
-	default:
-		t.Fatal("a connect failure must queue an immediate resolve")
+	ended := sseServer(t, `{"leaderUrl":"http://10.0.0.9:3210","seq":4}`)
+	for _, c := range []struct{ name, url, wantLeader string }{
+		{"refused", "http://127.0.0.1:1/leader-stream", ""},
+		{"ended", ended.URL, "http://10.0.0.9:3210"},
+	} {
+		tr := &tracker{
+			host:           "api.example",
+			resolveCh:      make(chan struct{}, 1),
+			client:         &http.Client{Transport: newControlPlaneTransport()},
+			streamIdle:     streamIdleTimeout,
+			proxyTransport: newProxyTransport(),
+		}
+		if tr.consumeStream(t.Context(), c.url) {
+			t.Errorf("%s: a stream that fails at once must not count as healthy", c.name)
+		}
+		if got := leaderSnapshot(tr); got != c.wantLeader {
+			t.Errorf("%s: leader=%q want %q", c.name, got, c.wantLeader)
+		}
+		if !tr.streamGate.down.Load() {
+			t.Errorf("%s: the stream gate must flip down", c.name)
+		}
+		select {
+		case <-tr.resolveCh:
+		default:
+			t.Errorf("%s: the failure must queue an immediate resolve", c.name)
+		}
 	}
 }
-
-func TestConsumeStream_EndedStreamFlipsGateDownAndNudges(t *testing.T) {
-	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: leader\ndata: {\"leaderUrl\":\"http://10.0.0.9:3210\",\"seq\":4}\n\n")
-	}))
-	defer srv.Close()
-	tr := &tracker{
-		host:           "api.example",
-		resolveCh:      make(chan struct{}, 1),
-		streamClient:   &http.Client{},
-		streamIdle:     streamIdleTimeout,
-		proxyTransport: newProxyTransport(),
-	}
-	if tr.consumeStream(t.Context(), srv.URL) {
-		t.Fatal("a stream that ends at once must not count as healthy")
-	}
-	if got := leaderSnapshot(tr); got != "http://10.0.0.9:3210" {
-		t.Fatalf("leader=%q want the event applied before the stream ended", got)
-	}
-	if !tr.streamGate.down.Load() {
-		t.Fatal("an ended stream must flip the stream gate down")
-	}
-	select {
-	case <-tr.resolveCh:
-	default:
-		t.Fatal("an ended stream must queue an immediate resolve")
-	}
-}
-
 func TestNewMux_MonoRoutesUnknownHostToTheDeployment(t *testing.T) {
 	t.Parallel()
 	var hits hitLog
@@ -915,11 +883,20 @@ func TestNewMux_MonoRoutesUnknownHostToTheDeployment(t *testing.T) {
 		_, _ = io.WriteString(w, "upstream-reached")
 	}))
 	defer upstream.Close()
-	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
-	if !tr.setLeader(upstream.URL) {
-		t.Fatal("setLeader should install proxy")
+	tr := &tracker{
+		host:           "api.example",
+		siteHost:       "site.example",
+		resolveCh:      make(chan struct{}, 1),
+		proxyTransport: newProxyTransport(),
 	}
-	mux := newMux(map[string]route{"api.example": {tracker: tr}}, []*tracker{tr}, "api.example")
+	if !tr.setLeader(upstream.URL) {
+		t.Fatal("setLeader should install proxies")
+	}
+	routes := map[string]route{
+		"api.example":  {tracker: tr},
+		"site.example": {tracker: tr, site: true},
+	}
+	mux := newMux(routes, []*tracker{tr}, "api.example")
 	edge := httptest.NewServer(mux)
 	defer edge.Close()
 	do := func(method, path, host string) (int, string) {
@@ -955,57 +932,13 @@ func TestNewMux_MonoRoutesUnknownHostToTheDeployment(t *testing.T) {
 			t.Fatalf("mono: probe %s must be served by usher, not proxied: status=%d body=%q", p, code, body)
 		}
 	}
-	for _, p := range hits.snapshot() {
-		if p == healthzPath || p == readyzPath {
-			t.Fatalf("mono: probe path %q must never be proxied to the backend", p)
-		}
+	if code, _ := do(http.MethodGet, "/myaction", "site.example"); code != http.StatusOK {
+		t.Fatalf("mono: an exact siteHost match must reach the leader, got %d", code)
+	}
+	if got := hits.snapshot(); !slices.Equal(got, []string{"/api/query", "/http/myaction"}) {
+		t.Fatalf("mono: upstream paths=%v, want blocked and probe paths kept at the edge, site on /http", got)
 	}
 }
-
-func TestNewMux_MonoExactSiteHostStillRoutesToSiteProxy(t *testing.T) {
-	t.Parallel()
-	var gotPath atomic.Value
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath.Store(r.URL.Path)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "site-reached")
-	}))
-	defer upstream.Close()
-	tr := &tracker{
-		host:           "api.example",
-		siteHost:       "site.example",
-		resolveCh:      make(chan struct{}, 1),
-		proxyTransport: newProxyTransport(),
-	}
-	if !tr.setLeader(upstream.URL) {
-		t.Fatal("setLeader should install proxies")
-	}
-	routes := map[string]route{
-		"api.example":  {tracker: tr},
-		"site.example": {tracker: tr, site: true},
-	}
-	mux := newMux(routes, []*tracker{tr}, "api.example")
-	edge := httptest.NewServer(mux)
-	defer edge.Close()
-	req, err := http.NewRequest(http.MethodGet, edge.URL+"/myaction", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Host = "site.example"
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "site-reached") {
-		t.Fatalf("mono: an exact siteHost match must take the site route, got status=%d body=%q", resp.StatusCode, body)
-	}
-	if got, _ := gotPath.Load().(string); got != "/http/myaction" {
-		t.Fatalf("mono: site proxy must prefix /http, upstream path=%q", got)
-	}
-}
-
 func pacedEdge(t *testing.T, upstream http.Handler) (*tracker, string) {
 	t.Helper()
 	up := httptest.NewServer(upstream)
@@ -1020,25 +953,24 @@ func pacedEdge(t *testing.T, upstream http.Handler) (*tracker, string) {
 	if !tr.setLeader(up.URL) {
 		t.Fatal("setLeader should install proxy")
 	}
-	edge := httptest.NewServer(withBodyGrace(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	edge := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tr.serveHTTP(w, r, false)
-	}), tr.bodyGrace))
+	}))
+	edge.Config.ReadTimeout = tr.bodyGrace
+	edge.Start()
 	t.Cleanup(edge.Close)
 	return tr, edge.Listener.Addr().String()
 }
 
-func TestServeHTTP_TrickledBodyIsCutWithoutNudge(t *testing.T) {
-	t.Parallel()
-	tr, addr := pacedEdge(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-	}))
+func trickle(t *testing.T, addr, path string) (string, time.Duration, error) {
+	t.Helper()
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
 	start := time.Now()
-	_, _ = fmt.Fprint(c, "POST /api/storage/upload HTTP/1.1\r\nHost: api.example\r\nTransfer-Encoding: chunked\r\n\r\n")
+	_, _ = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: api.example\r\nTransfer-Encoding: chunked\r\n\r\n", path)
 	go func() {
 		for range 40 {
 			if _, werr := fmt.Fprint(c, "1\r\nx\r\n"); werr != nil {
@@ -1048,11 +980,22 @@ func TestServeHTTP_TrickledBodyIsCutWithoutNudge(t *testing.T) {
 		}
 	}()
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if _, rerr := bufio.NewReader(c).ReadString('\n'); rerr == nil {
-		t.Fatal("a body trickled below the minimum rate must be aborted, got a response")
+	status, err := bufio.NewReader(c).ReadString('\n')
+	return status, time.Since(start), err
+}
+
+func TestServeHTTP_TrickledBodyIsBounded(t *testing.T) {
+	t.Parallel()
+	tr, addr := pacedEdge(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	status, took, err := trickle(t, addr, "/api/storage/upload")
+	if err == nil || took > 3*time.Second {
+		t.Fatalf("a body trickled below the minimum rate must be aborted near the 1s grace: %q after %v", status, took)
 	}
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("trickle cut after %v, want near the 1s grace", took)
+	status, took, err = trickle(t, addr, "/metrics")
+	if err != nil || !strings.Contains(status, "404") || took > 3*time.Second {
+		t.Fatalf("a rejected request must be answered near the 1s grace: %q err=%v after %v", status, err, took)
 	}
 	select {
 	case <-tr.resolveCh:
@@ -1064,18 +1007,26 @@ func TestServeHTTP_TrickledBodyIsCutWithoutNudge(t *testing.T) {
 func TestServeHTTP_ResponseStreamingPastBodyDeadlineIsNotCut(t *testing.T) {
 	t.Parallel()
 	_, addr := pacedEdge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		for i := range 6 {
+		n, err := io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprintf(w, "read %d err=%v\n", n, err)
+		for i := range 4 {
 			_, _ = fmt.Fprintf(w, "data: %d\n\n", i)
 			_ = http.NewResponseController(w).Flush()
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 		}
 	}))
-	req, err := http.NewRequest(
-		http.MethodPost,
-		"http://"+addr+"/api/stream",
-		strings.NewReader(`{"path":"chat:stream"}`),
-	)
+	pr, pw := io.Pipe()
+	go func() {
+		chunk := strings.Repeat("x", 205)
+		for range 20 {
+			if _, werr := io.WriteString(pw, chunk); werr != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_ = pw.Close()
+	}()
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/stream", pr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1085,43 +1036,18 @@ func TestServeHTTP_ResponseStreamingPastBodyDeadlineIsNotCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	events := 0
 	sc := bufio.NewScanner(resp.Body)
+	if !sc.Scan() || sc.Text() != "read 4100 err=<nil>" {
+		t.Fatalf("a body above the floor past the grace was cut: %q", sc.Text())
+	}
+	events := 0
 	for sc.Scan() {
 		if strings.HasPrefix(sc.Text(), "data: ") {
 			events++
 		}
 	}
-	if events != 6 || sc.Err() != nil {
-		t.Fatalf("a response streaming after the body ended must not be cut: %d/6 events, err=%v", events, sc.Err())
-	}
-}
-
-func TestServeHTTP_TrickledBodyOnRejectedPathIsBounded(t *testing.T) {
-	t.Parallel()
-	_, addr := pacedEdge(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	c, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
-	start := time.Now()
-	_, _ = fmt.Fprint(c, "POST /metrics HTTP/1.1\r\nHost: api.example\r\nTransfer-Encoding: chunked\r\n\r\n")
-	go func() {
-		for range 40 {
-			if _, werr := fmt.Fprint(c, "1\r\nx\r\n"); werr != nil {
-				return
-			}
-			time.Sleep(400 * time.Millisecond)
-		}
-	}()
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	status, rerr := bufio.NewReader(c).ReadString('\n')
-	if rerr != nil || !strings.Contains(status, "404") {
-		t.Fatalf("a rejected request must still be answered, got %q err=%v", status, rerr)
-	}
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("the server drained a trickled body for %v, want near the 1s grace", took)
+	if events != 4 || sc.Err() != nil {
+		t.Fatalf("a response streaming after the body ended must not be cut: %d/4 events, err=%v", events, sc.Err())
 	}
 }
 

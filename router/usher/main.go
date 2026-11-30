@@ -33,20 +33,19 @@ const (
 	upstreamDialTimeout     = 5 * time.Second
 	upstreamKeepAlive       = 15 * time.Second
 	upstreamKeepAliveProbes = 3
-	streamBufferMax         = 1 << 16
+	upstreamHalfCloseMillis = int(upstreamKeepAlive * (1 + upstreamKeepAliveProbes) / time.Millisecond)
+	sockoptTCPUserTimeout   = 0x12
 	resolveTimeout          = 3 * time.Second
 	resolveInterval         = 60 * time.Second
 	nudgeCoalesceInterval   = 1 * time.Second
 	fastResolveInterval     = 5 * time.Second
 	readHeaderTimeout       = 10 * time.Second
 	idleTimeout             = 150 * time.Second
-	controlPlaneIdleTimeout = 120 * time.Second
 	shutdownTimeout         = 10 * time.Second
 	streamBackoffInitial    = 1 * time.Second
 	streamBackoffCap        = 15 * time.Second
 	streamHealthyAfter      = 30 * time.Second
 	streamIdleTimeout       = 75 * time.Second
-	instancePrefix          = "/instance"
 	maxClientVersionBytes   = 128
 	healthzPath             = "/usher/healthz"
 	readyzPath              = "/usher/readyz"
@@ -57,8 +56,9 @@ const (
 )
 
 var (
-	labelValueRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$`)
-	hostnameRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+	errFollowerGate = errors.New("follower gate")
+	labelValueRe    = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$`)
+	hostnameRe      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 )
 
 type deploymentCfg struct {
@@ -92,7 +92,6 @@ type tracker struct {
 	bodyGrace      time.Duration
 	bodyRate       int64
 	client         *http.Client
-	streamClient   *http.Client
 	proxyTransport *http.Transport
 	resolveCh      chan struct{}
 	resolveMu      sync.Mutex
@@ -103,6 +102,7 @@ type tracker struct {
 	noLeaderLog    logThrottle
 	proxyBuffers   bufferPool
 	resolved       atomic.Bool
+	applyMu        sync.Mutex
 	mu             sync.RWMutex
 	lastAppliedSeq uint64
 	lastEpoch      uint64
@@ -126,9 +126,10 @@ func (g *stateGate) ok() bool {
 func newProxyTransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // usher never replaces http.DefaultTransport
 	tr.Proxy = nil
+	tr.DisableCompression = true
 	tr.MaxIdleConns = 1024
 	tr.MaxIdleConnsPerHost = 512
-	tr.DialContext = (&net.Dialer{
+	d := &net.Dialer{
 		Timeout: upstreamDialTimeout,
 		KeepAliveConfig: net.KeepAliveConfig{
 			Enable:   true,
@@ -136,8 +137,26 @@ func newProxyTransport() *http.Transport {
 			Interval: upstreamKeepAlive,
 			Count:    upstreamKeepAliveProbes,
 		},
-	}).DialContext
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := d.DialContext(ctx, network, addr)
+		if tc, ok := c.(*net.TCPConn); ok {
+			return upstreamConn{tc}, nil
+		}
+		return c, err
+	}
 	return tr
+}
+
+type upstreamConn struct{ *net.TCPConn }
+
+func (c upstreamConn) CloseWrite() error {
+	if raw, err := c.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, sockoptTCPUserTimeout, upstreamHalfCloseMillis)
+		})
+	}
+	return c.TCPConn.CloseWrite()
 }
 
 type bufferPool struct{ pool sync.Pool }
@@ -189,7 +208,11 @@ func (t *tracker) newReverseProxy(u *url.URL) *httputil.ReverseProxy {
 				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 				return
 			}
-			if t.upstreamErrLog.allow() {
+			if pb, ok := r.Body.(*pacedBody); ok && pb.clientErr(err) {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			if !errors.Is(err, errFollowerGate) && t.upstreamErrLog.allow() {
 				log.Printf("usher: %s upstream error: %v", t.host, err)
 			}
 			t.nudgeResolve()
@@ -199,71 +222,64 @@ func (t *tracker) newReverseProxy(u *url.URL) *httputil.ReverseProxy {
 		ModifyResponse: func(resp *http.Response) error {
 			gated := resp.Header.Get(followerGateHeader) != ""
 			resp.Header.Del(followerGateHeader)
-			if resp.StatusCode != http.StatusMisdirectedRequest || !gated {
-				return nil
+			if resp.StatusCode == http.StatusMisdirectedRequest && gated {
+				return errFollowerGate
 			}
-			_ = resp.Body.Close()
-			body := []byte("service unavailable\n")
-			resp.StatusCode = http.StatusServiceUnavailable
-			resp.Status = "503 " + http.StatusText(http.StatusServiceUnavailable)
-			resp.Header = make(http.Header)
-			resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
-			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-			resp.Header.Set("Retry-After", "1")
-			resp.ContentLength = int64(len(body))
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			resp.Trailer = nil
-			resp.TransferEncoding = nil
-			t.nudgeResolve()
 			return nil
 		},
 	}
 }
 
 func (t *tracker) applyLeader(lr leaderResponse, fromPoll bool) bool {
+	t.applyMu.Lock()
+	defer t.applyMu.Unlock()
 	var u *url.URL
-	var err error
-	leaderURL := lr.LeaderURL
-	if leaderURL != "" {
-		u, err = url.ParseRequestURI(leaderURL)
+	if lr.LeaderURL != "" {
+		var err error
+		u, err = url.ParseRequestURI(lr.LeaderURL)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			log.Printf("usher: %s bad leader url %q: %v", t.host, leaderURL, err)
+			log.Printf("usher: %s bad leader url %q: %v", t.host, lr.LeaderURL, err)
 			return false
 		}
 	}
+	change, ok := t.swapLeader(lr, u, fromPoll)
+	if ok {
+		log.Printf("usher: %s %s", t.host, change)
+	}
+	return ok
+}
+
+func (t *tracker) swapLeader(lr leaderResponse, u *url.URL, fromPoll bool) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if lr.Epoch != t.lastEpoch {
 		if !fromPoll {
 			t.wakeResolve()
-			return false
+			return "", false
 		}
 		t.lastEpoch = lr.Epoch
 		t.lastAppliedSeq = 0
 	}
 	if lr.Seq <= t.lastAppliedSeq {
-		return false
+		return "", false
 	}
 	t.lastAppliedSeq = lr.Seq
-	if leaderURL == t.leaderURL {
-		return false
+	if lr.LeaderURL == t.leaderURL {
+		return "", false
 	}
 	t.proxyTransport.CloseIdleConnections()
-	if leaderURL == "" {
+	if u == nil {
 		t.leaderURL, t.proxy, t.siteProxy = "", nil, nil
-		log.Printf("usher: %s leader cleared (none available)", t.host)
-		return true
+		return "leader cleared (none available)", true
 	}
-	t.leaderURL, t.proxy = leaderURL, t.newReverseProxy(u)
-	if t.siteHost != "" {
-		su := *u
-		su.Path = "/http"
-		t.siteProxy = t.newReverseProxy(&su)
-		log.Printf("usher: %s leader -> %s (site %s -> %s)", t.host, leaderURL, t.siteHost, su.String())
-	} else {
-		log.Printf("usher: %s leader -> %s", t.host, leaderURL)
+	t.leaderURL, t.proxy = lr.LeaderURL, t.newReverseProxy(u)
+	if t.siteHost == "" {
+		return "leader -> " + lr.LeaderURL, true
 	}
-	return true
+	su := *u
+	su.Path = "/http"
+	t.siteProxy = t.newReverseProxy(&su)
+	return fmt.Sprintf("leader -> %s (site %s -> %s)", lr.LeaderURL, t.siteHost, su.String()), true
 }
 
 func (t *tracker) currentLeader(site bool) *httputil.ReverseProxy {
@@ -296,11 +312,11 @@ func (t *tracker) queryBigbrain(ctx context.Context) (leaderResponse, error) {
 	if err != nil {
 		return leaderResponse{}, err
 	}
-	resp, err := t.client.Do(req) //nolint:bodyclose // drainClose drains and closes the body
+	resp, err := t.client.Do(req)
 	if err != nil {
 		return leaderResponse{}, err
 	}
-	defer drainClose(resp.Body)
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusServiceUnavailable {
 		return leaderResponse{}, fmt.Errorf("bigbrain leader query: unexpected status %d", resp.StatusCode)
 	}
@@ -308,13 +324,9 @@ func (t *tracker) queryBigbrain(ctx context.Context) (leaderResponse, error) {
 	if err = json.NewDecoder(io.LimitReader(resp.Body, bodyReadLimit)).Decode(&lr); err != nil {
 		return leaderResponse{}, err
 	}
-	if resp.StatusCode == http.StatusOK {
-		return lr, nil
-	}
-	if lr.Epoch == 0 {
+	if resp.StatusCode == http.StatusServiceUnavailable && lr.Epoch == 0 {
 		return leaderResponse{}, errors.New("bigbrain leader query: 503 without epoch is not authoritative")
 	}
-	lr.LeaderURL = ""
 	return lr, nil
 }
 
@@ -322,11 +334,7 @@ func (t *tracker) streamBigbrain(ctx context.Context) {
 	u := strings.TrimRight(t.bigbrainURL, "/") + "/registry/deployments/" + t.name + "/leader-stream"
 	backoff := streamBackoffInitial
 	for {
-		if ctx.Err() != nil {
-			return
-		}
-		healthy := t.consumeStream(ctx, u)
-		if healthy {
+		if t.consumeStream(ctx, u) {
 			backoff = streamBackoffInitial
 		}
 		select {
@@ -335,14 +343,11 @@ func (t *tracker) streamBigbrain(ctx context.Context) {
 		case <-time.After(backoff):
 		}
 		backoff *= 2
-		if backoff > streamBackoffCap {
-			backoff = streamBackoffCap
-		}
+		backoff = min(backoff, streamBackoffCap)
 	}
 }
 
 func (t *tracker) consumeStream(ctx context.Context, u string) bool {
-	started := time.Now()
 	idle := t.streamIdle
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -354,6 +359,7 @@ func (t *tracker) consumeStream(ctx context.Context, u string) bool {
 		}
 		return false
 	}
+	started := time.Now()
 	defer func() { _ = resp.Body.Close() }()
 	if t.streamGate.ok() {
 		log.Printf("usher: %s leader-stream connected", t.host)
@@ -361,7 +367,6 @@ func (t *tracker) consumeStream(ctx context.Context, u string) bool {
 	watchdog := time.AfterFunc(idle, cancel)
 	defer watchdog.Stop()
 	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, bodyReadLimit), streamBufferMax)
 	for sc.Scan() {
 		watchdog.Reset(idle)
 		t.handleStreamLine(sc.Text())
@@ -387,8 +392,7 @@ func (t *tracker) openStream(ctx context.Context, u string) (*http.Response, err
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "text/event-stream")
-	resp, err := t.streamClient.Do(req)
+	resp, err := t.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +419,7 @@ func (t *tracker) handleStreamLine(line string) {
 func isBlockedAPIPath(p string) bool {
 	for _, candidate := range []string{p, path.Clean("/" + p)} {
 		c := strings.ToLower(candidate)
-		if c == instancePrefix || strings.HasPrefix(c, instancePrefix+"/") || c == "/http" ||
+		if c == "/instance" || strings.HasPrefix(c, "/instance/") || c == "/http" ||
 			strings.HasPrefix(c, "/http/") || c == "/metrics" || strings.HasPrefix(c, "/metrics/") ||
 			c == "/readyz" {
 			return true
@@ -430,7 +434,12 @@ func (t *tracker) serveHTTP(w http.ResponseWriter, r *http.Request, site bool) {
 		return
 	}
 	if !allowedMethod(r.Method) {
+		w.Header().Set("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if strings.ContainsFunc(r.Header.Get("Upgrade"), func(c rune) bool { return c < ' ' || c > '~' }) {
+		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	for _, v := range r.Header.Values("Convex-Client") {
@@ -479,14 +488,20 @@ type pacedBody struct {
 	n       int64
 	mu      sync.Mutex
 	settled bool
+	err     error
 }
 
 func (b *pacedBody) Read(p []byte) (int, error) {
 	b.setDeadline(b.start.Add(b.grace+time.Duration(b.n)*b.perByte), false)
 	n, err := b.ReadCloser.Read(p)
 	b.n += int64(n)
-	if errors.Is(err, io.EOF) {
+	switch {
+	case errors.Is(err, io.EOF):
 		b.setDeadline(time.Time{}, true)
+	case err != nil:
+		b.mu.Lock()
+		b.err = err
+		b.mu.Unlock()
 	}
 	return n, err
 }
@@ -501,20 +516,17 @@ func (b *pacedBody) setDeadline(t time.Time, final bool) {
 	b.settled = final
 }
 
+func (b *pacedBody) clientErr(err error) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err != nil && errors.Is(err, b.err)
+}
+
 func (b *pacedBody) Close() error {
 	b.mu.Lock()
 	b.settled = true
 	b.mu.Unlock()
 	return b.ReadCloser.Close()
-}
-
-func withBodyGrace(next http.Handler, grace time.Duration) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != http.NoBody {
-			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(grace))
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func allowedMethod(method string) bool {
@@ -549,14 +561,12 @@ func startTracker(
 		bodyGrace:      bodyReadGrace,
 		bodyRate:       bodyMinRate,
 		client:         client,
-		streamClient:   &http.Client{Transport: newControlPlaneTransport()},
 		proxyTransport: newProxyTransport(),
 		resolveCh:      make(chan struct{}, 1),
 	}
 	go t.resolveLoop(ctx)
 	go t.streamBigbrain(ctx)
-	//nolint:gosec // operator-configured values, not request data
-	log.Printf("usher: configured host=%s siteHost=%q name=%s bigbrain=%q", d.Host, d.SiteHost, d.Name, bigbrainURL)
+	log.Printf("usher: configured host=%s siteHost=%q name=%s", d.Host, d.SiteHost, d.Name)
 	return t
 }
 
@@ -612,9 +622,7 @@ func newControlPlaneTransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // usher never replaces http.DefaultTransport
 	tr.Proxy = nil
 	tr.ResponseHeaderTimeout = resolveTimeout
-	tr.MaxIdleConns = 16
-	tr.MaxIdleConnsPerHost = 4
-	tr.IdleConnTimeout = controlPlaneIdleTimeout
+	tr.DisableKeepAlives = true
 	return tr
 }
 
@@ -647,6 +655,7 @@ func serveProbe(w http.ResponseWriter, r *http.Request, trackers []*tracker) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -728,8 +737,9 @@ func run(cfg config, addr, bigbrainURL string, maxBody int64, mono bool, ln net.
 	//nolint:gosec // operator-configured values, not request data
 	log.Printf("usher listening on %s, %d deployment(s), bigbrain=%q", addr, len(cfg.Deployments), bigbrainURL)
 	srv := &http.Server{
-		Handler:           withBodyGrace(newMux(routes, trackers, monoHost), bodyReadGrace),
+		Handler:           newMux(routes, trackers, monoHost),
 		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readHeaderTimeout + bodyReadGrace,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
 	}
@@ -765,8 +775,9 @@ func validateConfig(cfg config, bigbrainURL string, mono bool) error {
 		return errors.New("mono mode requires exactly one deployment")
 	}
 	u, err := url.ParseRequestURI(bigbrainURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return errors.New("USHER_BIGBRAIN_URL must be an absolute http(s) URL")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.ForceQuery {
+		return errors.New("USHER_BIGBRAIN_URL must be an absolute http(s) URL without userinfo or query")
 	}
 	return validateDeployments(cfg.Deployments)
 }
@@ -778,26 +789,25 @@ func validateDeployments(deployments []deploymentCfg) error {
 		if d.Host == "" {
 			return errors.New("deployment host must not be empty")
 		}
-		name := d.Name
-		if !labelValueRe.MatchString(name) {
-			return fmt.Errorf("deployment %s: name %q must be a Kubernetes label value", d.Host, name)
+		if !labelValueRe.MatchString(d.Name) {
+			return fmt.Errorf("deployment %s: name %q must be a Kubernetes label value", d.Host, d.Name)
 		}
-		if prev, dup := names[name]; dup {
-			return fmt.Errorf("deployments %q and %q resolve to the same name %q", prev, d.Host, name)
+		if prev, dup := names[d.Name]; dup {
+			return fmt.Errorf("deployments %q and %q resolve to the same name %q", prev, d.Host, d.Name)
 		}
-		names[name] = d.Host
+		names[d.Name] = d.Host
 		for _, host := range []string{d.Host, d.SiteHost} {
 			if host == "" {
 				continue
 			}
-			if !hostnameRe.MatchString(strings.ToLower(host)) {
+			lower := strings.ToLower(host)
+			if !hostnameRe.MatchString(lower) {
 				return fmt.Errorf("deployment host %q must be a bare hostname", host)
 			}
-			host = strings.ToLower(host)
-			if _, exists := hosts[host]; exists {
-				return fmt.Errorf("duplicate deployment host %q", host)
+			if _, exists := hosts[lower]; exists {
+				return fmt.Errorf("duplicate deployment host %q", lower)
 			}
-			hosts[host] = struct{}{}
+			hosts[lower] = struct{}{}
 		}
 	}
 	return nil
@@ -822,9 +832,4 @@ func stripPort(host string) string {
 		return h
 	}
 	return host
-}
-
-func drainClose(rc io.ReadCloser) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(rc, bodyReadLimit))
-	_ = rc.Close()
 }
