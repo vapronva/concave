@@ -24,7 +24,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "convex.componentLabels" (dict "ctx" . "component" "follower") | nindent 8 }}
+        {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "follower") | nindent 8 }}
         {{- include "convex.backendDiscoveryLabels" (dict "ctx" . "role" "follower") | nindent 8 }}
     spec:
       {{- with include "convex.imagePullSecrets" . }}{{- . | nindent 6 }}{{- end }}

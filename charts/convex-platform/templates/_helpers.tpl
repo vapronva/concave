@@ -11,8 +11,8 @@
 {{- end -}}
 
 {{- define "convex.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "convex.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "convex.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
 {{- define "convex.labels" -}}

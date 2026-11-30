@@ -4,7 +4,7 @@ type: application
 
 name: convex-platform
 
-version: 0.16.1
+version: 0.16.2
 
 maintainers:
   - name: Vladimir Malinovskiy

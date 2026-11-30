@@ -10,7 +10,7 @@
 {{- $funrunActionBudget := int (ternary .Values.backend.actionUserTimeoutSeconds 600 (eq (include "convex.set" .Values.backend.actionUserTimeoutSeconds) "1") | int64) }}
 {{- $funrunShutdownNeed := add 15 $funrunDrainDelay 30 $funrunActionBudget 300 }}
 {{- if gt $funrunShutdownNeed (int .Values.funrun.terminationGracePeriodSeconds) }}
-{{- fail (printf "funrun.terminationGracePeriodSeconds=%d is below the %d seconds a clean shutdown needs: 15 (preStop sleep) + %d (drain delay) + 30 (snapshot wait) + %d (V8_ACTION_USER_TIMEOUT_SECS) + 300 (V8_ACTION_SYSTEM_TIMEOUT_SECONDS); raise funrun.terminationGracePeriodSeconds or lower backend.actionUserTimeoutSeconds" (int .Values.funrun.terminationGracePeriodSeconds) $funrunShutdownNeed $funrunDrainDelay $funrunActionBudget) }}
+{{- fail (printf "funrun.terminationGracePeriodSeconds=%d is below the %d seconds a clean shutdown needs: 15 (preStop sleep) + %d (drain delay) + 30 (pre-execution wait) + %d (V8_ACTION_USER_TIMEOUT_SECS) + 300 (V8_ACTION_SYSTEM_TIMEOUT_SECONDS); raise funrun.terminationGracePeriodSeconds or lower backend.actionUserTimeoutSeconds" (int .Values.funrun.terminationGracePeriodSeconds) $funrunShutdownNeed $funrunDrainDelay $funrunActionBudget) }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -32,7 +32,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "convex.componentLabels" (dict "ctx" . "component" "funrun") | nindent 8 }}
+        {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "funrun") | nindent 8 }}
         {{- include "convex.componentDiscoveryLabel" (dict "ctx" . "component" "funrun") | nindent 8 }}
     spec:
       {{- with include "convex.imagePullSecrets" . }}{{- . | nindent 6 }}{{- end }}
@@ -81,8 +81,8 @@ spec:
             - name: FUNRUN_INSTANCE_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "convex.instanceSecretName" . }}
-                  key: {{ default "instance-secret" .Values.instance.secretRef.key }}
+                  name: {{ include "convex.instanceSecretName" . | quote }}
+                  key: {{ default "instance-secret" .Values.instance.secretRef.key | quote }}
             {{- include "convex.pgEnv" . | nindent 12 }}
             {{- if .Values.funrun.podDeletionCost.enabled }}
             - name: CONVEX_FUNRUN_POD_DELETION_COST

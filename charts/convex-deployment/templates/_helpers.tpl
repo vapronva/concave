@@ -11,8 +11,8 @@
 {{- end -}}
 
 {{- define "convex.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "convex.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "convex.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
 {{- define "convex.labels" -}}
@@ -36,7 +36,6 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "convex.followerName" -}}{{ include "convex.fullname" . }}-follower{{- end -}}
 {{- define "convex.funrunName" -}}{{ include "convex.fullname" . }}-funrun{{- end -}}
 {{- define "convex.dashboardName" -}}{{ include "convex.fullname" . }}-dashboard{{- end -}}
-{{- define "convex.envConfigName" -}}{{ include "convex.fullname" . }}-env{{- end -}}
 {{- define "convex.ckicName" -}}{{ include "convex.fullname" . }}-ckic{{- end -}}
 
 {{- define "convex.ckicCors" -}}
@@ -180,7 +179,7 @@ convex/component: {{ .component }}
 
 {{- define "convex.dataVolumeMount" -}}
 - name: data
-  mountPath: {{ include "convex.storageMountPath" . }}
+  mountPath: {{ include "convex.storageMountPath" . | quote }}
 {{- end -}}
 
 {{- define "convex.pgEnv" -}}
@@ -191,8 +190,8 @@ convex/component: {{ .component }}
 - name: DB_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ include "convex.dbSecretName" . }}
-      key: {{ default "db-password" $db.passwordRef.key }}
+      name: {{ include "convex.dbSecretName" . | quote }}
+      key: {{ default "db-password" $db.passwordRef.key | quote }}
 - name: POSTGRES_URL
   value: "postgres://{{ $db.user }}:$(DB_PASSWORD)@{{ required "db.host is required" $db.host }}:{{ $db.port }}?options=-cidle_in_transaction_session_timeout%3D10s%09-ctcp_keepalives_idle%3D60%09-ctcp_keepalives_interval%3D10%09-ctcp_keepalives_count%3D3{{- if eq $db.sslMode "disable" }}&sslmode=disable{{- end }}"
 {{- if eq $db.sslMode "disable" }}
@@ -207,8 +206,8 @@ convex/component: {{ .component }}
 - name: INSTANCE_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ include "convex.instanceSecretName" . }}
-      key: {{ default "instance-secret" .Values.instance.secretRef.key }}
+      name: {{ include "convex.instanceSecretName" . | quote }}
+      key: {{ default "instance-secret" .Values.instance.secretRef.key | quote }}
 {{ include "convex.pgEnv" . }}
 - name: CONVEX_CLOUD_ORIGIN
   value: "https://{{ required "hosts.api is required" .Values.hosts.api }}"
@@ -228,8 +227,8 @@ convex/component: {{ .component }}
 - name: CONVEX_CONTROL_PLANE_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ . }}
-      key: {{ default "control-plane-token" $.Values.controlPlane.tokenSecretRef.key }}
+      name: {{ . | quote }}
+      key: {{ default "control-plane-token" $.Values.controlPlane.tokenSecretRef.key | quote }}
 {{- end }}
 {{- end -}}
 
@@ -258,12 +257,21 @@ seccompProfile:
   imagePullPolicy: {{ $ctx.Values.image.pullPolicy }}
   ports:
     - { name: cloud, containerPort: 3210 }
-  envFrom:
-    - configMapRef:
-        name: {{ include "convex.envConfigName" $ctx }}
+  {{- $roleExtra := list }}
+  {{- if eq .role "follower" }}{{ $roleExtra = $ctx.Values.ha.follower.extraEnv | default list }}{{ end }}
+  {{- $overridden := dict }}
+  {{- range $roleExtra }}{{ $_ := set $overridden .name true }}{{ end }}
+  {{- $extraNames := deepCopy $overridden }}
+  {{- range $ctx.Values.backend.extraEnv }}{{ $_ := set $extraNames .name true }}{{ end }}
   env:
     - name: CONVEX_BACKEND_ROLE
       value: {{ .role }}
+    {{- range $name, $value := dict "DISABLE_BEACON" "true" "DATA_DIR" (include "convex.storageMountPath" $ctx) }}
+    {{- if not (hasKey $extraNames $name) }}
+    - name: {{ $name }}
+      value: {{ $value | quote }}
+    {{- end }}
+    {{- end }}
     {{- include "convex.commonBackendEnv" $ctx | nindent 4 }}
     {{- if $ctx.Values.funrun.enabled }}
     - name: CONVEX_FUNRUN_ADDR
@@ -280,10 +288,6 @@ seccompProfile:
     {{- end }}
     {{- with include "convex.sharedTunableEnv" $ctx | trim }}{{ . | nindent 4 }}{{- end }}
     {{- with include "convex.backendTunableEnv" $ctx | trim }}{{ . | nindent 4 }}{{- end }}
-    {{- $roleExtra := list }}
-    {{- if eq .role "follower" }}{{ $roleExtra = $ctx.Values.ha.follower.extraEnv | default list }}{{ end }}
-    {{- $overridden := dict }}
-    {{- range $roleExtra }}{{ $_ := set $overridden .name true }}{{ end }}
     {{- range $ctx.Values.backend.extraEnv }}
     {{- if not (hasKey $overridden .name) }}
     {{- toYaml (list .) | nindent 4 }}
@@ -320,8 +324,8 @@ seccompProfile:
 - name: CONVEX_USAGE_SINK_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ include "convex.insightsTokenSecretName" . }}
-      key: {{ default "usage-token" .Values.insights.tokenRef.key }}
+      name: {{ include "convex.insightsTokenSecretName" . | quote }}
+      key: {{ default "usage-token" .Values.insights.tokenRef.key | quote }}
 {{- end -}}
 
 {{- define "convex.sharedTunableEnv" -}}

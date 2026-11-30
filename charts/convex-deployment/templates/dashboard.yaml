@@ -17,7 +17,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "convex.componentLabels" (dict "ctx" . "component" "dashboard") | nindent 8 }}
+        {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "dashboard") | nindent 8 }}
         {{- include "convex.componentDiscoveryLabel" (dict "ctx" . "component" "dashboard") | nindent 8 }}
     spec:
       {{- with include "convex.imagePullSecrets" . }}{{- . | nindent 6 }}{{- end }}

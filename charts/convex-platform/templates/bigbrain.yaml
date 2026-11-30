@@ -1,6 +1,5 @@
 {{- if .Values.bigbrain.enabled }}
 {{- $b := .Values.bigbrain -}}
-{{- $apiserverCertDir := "/var/run/bigbrain-apiserver" -}}
 {{- $deployments := required "deployments is required when bigbrain.enabled" .Values.deployments -}}
 {{- if eq (len $deployments) 0 -}}
 {{- fail "deployments must contain at least one entry when bigbrain.enabled" -}}
@@ -15,7 +14,7 @@ kind: ServiceAccount
 
 metadata:
   name: {{ include "convex.bigbrainName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "bigbrain") | nindent 4 }}
 
@@ -30,7 +29,7 @@ kind: Role
 
 metadata:
   name: {{ include "convex.bigbrainName" $ }}
-  namespace: {{ $namespace }}
+  namespace: {{ $namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" $ "component" "bigbrain") | nindent 4 }}
 
@@ -45,7 +44,7 @@ kind: RoleBinding
 
 metadata:
   name: {{ include "convex.bigbrainName" $ }}
-  namespace: {{ $namespace }}
+  namespace: {{ $namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" $ "component" "bigbrain") | nindent 4 }}
 
@@ -57,7 +56,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "convex.bigbrainName" $ }}
-    namespace: {{ $.Release.Namespace }}
+    namespace: {{ $.Release.Namespace | quote }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -65,7 +64,7 @@ kind: Deployment
 
 metadata:
   name: {{ include "convex.bigbrainName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "bigbrain") | nindent 4 }}
 
@@ -79,7 +78,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "convex.componentLabels" (dict "ctx" . "component" "bigbrain") | nindent 8 }}
+        {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "bigbrain") | nindent 8 }}
     spec:
       {{- with include "convex.imagePullSecrets" . }}{{- . | nindent 6 }}{{- end }}
       terminationGracePeriodSeconds: {{ $b.terminationGracePeriodSeconds }}
@@ -109,15 +108,15 @@ spec:
             - name: BIGBRAIN_CONTROL_PLANE_TOKEN_{{ $i }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "deployments[].controlPlaneTokenSecretRef.name is required" $cp.name }}
-                  key: {{ default "control-plane-token" $cp.key }}
+                  name: {{ required "deployments[].controlPlaneTokenSecretRef.name is required" $cp.name | quote }}
+                  key: {{ default "control-plane-token" $cp.key | quote }}
             {{- with $deployment.usageTokenSecretRef }}
             {{- if .name }}
             - name: BIGBRAIN_USAGE_TOKEN_{{ $i }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ .name }}
-                  key: {{ default "usage-token" .key }}
+                  name: {{ .name | quote }}
+                  key: {{ default "usage-token" .key | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -149,10 +148,6 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if $b.metricsApiserver.enabled }}
-          volumeMounts:
-            - { name: apiserver-certs, mountPath: {{ $apiserverCertDir }} }
-          {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -163,10 +158,6 @@ spec:
               drop: ["ALL"]
             seccompProfile:
               type: RuntimeDefault
-      {{- if $b.metricsApiserver.enabled }}
-      volumes:
-        - { name: apiserver-certs, emptyDir: {} }
-      {{- end }}
 
 ---
 apiVersion: v1
@@ -174,7 +165,7 @@ kind: Service
 
 metadata:
   name: {{ include "convex.bigbrainName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "bigbrain") | nindent 4 }}
 
@@ -200,7 +191,7 @@ metadata:
 spec:
   service:
     name: {{ include "convex.bigbrainName" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
     port: {{ $b.metricsApiserver.port }}
   group: custom.metrics.k8s.io
   version: v1beta1
@@ -220,7 +211,7 @@ metadata:
 spec:
   service:
     name: {{ include "convex.bigbrainName" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
     port: {{ $b.metricsApiserver.port }}
   group: custom.metrics.k8s.io
   version: v1beta2
@@ -245,7 +236,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "convex.bigbrainName" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -265,7 +256,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "convex.bigbrainName" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1

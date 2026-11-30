@@ -21,7 +21,7 @@ kind: ConfigMap
 
 metadata:
   name: {{ include "convex.usherName" . }}-config
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "usher") | nindent 4 }}
 
@@ -35,7 +35,7 @@ kind: Deployment
 
 metadata:
   name: {{ include "convex.usherName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "usher") | nindent 4 }}
 
@@ -48,7 +48,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "convex.componentLabels" (dict "ctx" . "component" "usher") | nindent 8 }}
+        {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "usher") | nindent 8 }}
       annotations:
         checksum/config: {{ toJson $usherConfig | sha256sum }}
     spec:
@@ -84,16 +84,12 @@ spec:
           {{- if and (not $bbUrl) .Values.bigbrain.enabled }}
           {{- $bbUrl = printf "http://%s.%s.svc.cluster.local:%s" (include "convex.bigbrainName" .) .Release.Namespace (include "convex.listenPort" .Values.bigbrain.listen) }}
           {{- end }}
-          {{- if or $bbUrl $u.extraEnv }}
           env:
-            {{- if $bbUrl }}
             - name: USHER_BIGBRAIN_URL
               value: {{ $bbUrl | quote }}
-            {{- end }}
             {{- with $u.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- end }}
           ports:
             - { name: http, containerPort: {{ include "convex.listenPort" $u.listen }} }
           volumeMounts:
@@ -136,7 +132,7 @@ kind: Service
 
 metadata:
   name: usher
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "usher") | nindent 4 }}
 
@@ -153,7 +149,7 @@ kind: PodDisruptionBudget
 
 metadata:
   name: {{ include "convex.usherName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "convex.componentLabels" (dict "ctx" . "component" "usher") | nindent 4 }}
 
