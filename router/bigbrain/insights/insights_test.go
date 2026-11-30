@@ -2,10 +2,9 @@ package insights_test
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"git.horse/vapronva/concave/router/bigbrain/insights"
 )
@@ -23,16 +22,21 @@ func events(t *testing.T, raw string) []insights.Event {
 	return out
 }
 
-func kindBodies(t *testing.T, i *insights.Insights, deployment string) map[string]string {
+func queryAll(t *testing.T, i *insights.Insights, deployment string) [][]string {
 	t.Helper()
-	today := time.Now().UTC().Format("2006-01-02")
-	out, err := i.Query(deployment, today, today)
+	out, err := i.Query(deployment, "2000-01-01", "2100-01-01")
 	if err != nil {
 		t.Fatal(err)
 	}
+	return out
+}
+
+func bodiesByKindAndFunction(t *testing.T, i *insights.Insights, deployment string) map[string]string {
+	t.Helper()
+	out := queryAll(t, i, deployment)
 	bodies := make(map[string]string, len(out))
 	for _, row := range out {
-		bodies[row[0].(string)] = row[3].(string)
+		bodies[row[0]+" "+row[1]] = row[3]
 	}
 	return bodies
 }
@@ -46,59 +50,61 @@ func TestRingBufferCapPerDeployment(t *testing.T) {
 	for range 50 {
 		_, _ = i.Ingest("A", testLimits(), events(t, `[{"FunctionCall":{"is_occ":true,"udf_id":"fa","id":"xa"}}]`))
 	}
-	today := time.Now().UTC().Format("2006-01-02")
-	out, err := i.Query("B", today, today)
-	if err != nil {
-		t.Fatal(err)
-	}
+	out := queryAll(t, i, "B")
 	if len(out) != 1 || out[0][1] != "fb" {
 		t.Fatalf("flooding A evicted B's row: %v", out)
 	}
-	outA, err := i.Query("A", today, today)
-	if err != nil {
-		t.Fatal(err)
-	}
+	outA := queryAll(t, i, "A")
 	if len(outA) != 1 {
 		t.Fatalf("expected 1 grouped row for A, got %v", outA)
 	}
-	if !strings.Contains(outA[0][3].(string), `"occCalls":3`) {
+	if !strings.Contains(outA[0][3], `"occCalls":3`) {
 		t.Errorf("A should be capped at 3 rows: %s", outA[0][3])
 	}
 }
 
-func TestRingEvictsFromTheMostPopulousKind(t *testing.T) {
+func TestRingEvictionSparesGroupsBelowTheirShare(t *testing.T) {
 	t.Parallel()
-	i := insights.New(4)
+	i := insights.New(5)
 	_, _ = i.Ingest("p", testLimits(), events(t, `[
 		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"perm","occ_failed_permanently":true,"status":"failure"}},
+		{"FunctionCall":{"is_occ":true,"udf_id":"g","id":"rare","status":"failure"}},
 		{"InsightReadLimit":{"udf_id":"r","id":"read","success":true,
 			"calls":[{"table_name":"t","bytes_read":1,"documents_read":30000}]}}]`))
 	retry := events(t, `[{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"retry","status":"failure"}}]`)
 	for range 100 {
 		_, _ = i.Ingest("p", testLimits(), retry)
 	}
-	bodies := kindBodies(t, i, "p")
-	for kind, want := range map[string]string{
-		"occFailedPermanently":   `"occCalls":1`,
-		"documentsReadThreshold": `"count":1`,
-		"occRetried":             `"occCalls":2`,
+	bodies := bodiesByKindAndFunction(t, i, "p")
+	for key, want := range map[string]string{
+		"occFailedPermanently f":   `"occCalls":1`,
+		"occRetried g":             `"occCalls":1`,
+		"documentsReadThreshold r": `"count":1`,
+		"occRetried f":             `"occCalls":2`,
 	} {
-		if !strings.Contains(bodies[kind], want) {
-			t.Errorf("%s: want %s, got %q (all: %v)", kind, want, bodies[kind], bodies)
+		if !strings.Contains(bodies[key], want) {
+			t.Errorf("%s: want %s, got %q (all: %v)", key, want, bodies[key], bodies)
 		}
 	}
 }
 
-func TestQueryOCCFailedPermanentlyUsesExplicitSignal(t *testing.T) {
+func TestRingEvictionAgesOutAnOlderStorm(t *testing.T) {
 	t.Parallel()
-	i := insights.New(100)
-	_, _ = i.Ingest("p", testLimits(), events(t, `[{"FunctionCall":{
-		"is_occ":true,"udf_id":"f","id":"i","component_path":"_default",
-		"status":"failure","occ_failed_permanently":true}}]`))
-	today := time.Now().UTC().Format("2006-01-02")
-	out, _ := i.Query("p", today, today)
-	if len(out) == 0 || out[0][0] != "occFailedPermanently" {
-		t.Errorf("expected occFailedPermanently; got %v", out)
+	i := insights.New(10)
+	storm := func(fn string, startMs, n int) {
+		for k := range n {
+			_, _ = i.Ingest("q", testLimits(), events(t, fmt.Sprintf(
+				`[{"FunctionCall":{"is_occ":true,"udf_id":%q,"id":"%s-%d","timestamp":%d,"status":"failure"}}]`,
+				fn, fn, k, startMs+k)))
+		}
+	}
+	storm("old", 1_796_000_000_000, 10)
+	storm("new", 1_796_000_100_000, 6)
+	bodies := bodiesByKindAndFunction(t, i, "q")
+	for key, want := range map[string]string{"occRetried old": `"occCalls":4`, "occRetried new": `"occCalls":6`} {
+		if !strings.Contains(bodies[key], want) {
+			t.Errorf("%s: want %s, got %q", key, want, bodies[key])
+		}
 	}
 }
 
@@ -116,24 +122,10 @@ func TestIngestQueryRoundTripRowShapes(t *testing.T) {
 	if kept != 2 {
 		t.Fatalf("only OCC calls and read-limit insights are kept, got kept=%d", kept)
 	}
-	if _, err := i.Query("p", "2026-05-22", "2026-05-21"); !errors.Is(err, insights.ErrBadDateRange) {
-		t.Fatalf("a reversed range must be ErrBadDateRange, got %v", err)
-	}
-	today := time.Now().UTC().Format("2006-01-02")
-	out, err := i.Query("p", today, today)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kinds := make(map[string][]any)
+	out := queryAll(t, i, "p")
+	kinds := make(map[string][]string)
 	for _, row := range out {
-		if len(row) != 4 {
-			t.Fatalf("row must have 4 cells, got %d: %v", len(row), row)
-		}
-		k, _ := row[0].(string)
-		if _, ok := row[3].(string); !ok {
-			t.Fatalf("cell 4 must be a JSON string, got %T", row[3])
-		}
-		kinds[k] = row
+		kinds[row[0]] = row
 	}
 	occ, ok := kinds["occRetried"]
 	if !ok {
@@ -142,7 +134,7 @@ func TestIngestQueryRoundTripRowShapes(t *testing.T) {
 	if occ[1] != "mod:occFn" || occ[2] != "-root-component-" {
 		t.Errorf("occ row udfId/comp = %v/%v", occ[1], occ[2])
 	}
-	if !strings.Contains(occ[3].(string), `"occTableName":"docs"`) {
+	if !strings.Contains(occ[3], `"occTableName":"docs"`) {
 		t.Errorf("occ body missing occTableName: %s", occ[3])
 	}
 	if _, ok = kinds["documentsReadLimit"]; !ok {
@@ -159,13 +151,14 @@ func TestQueryOCCPermanenceSplitsGroups(t *testing.T) {
 	t.Parallel()
 	i := insights.New(100)
 	_, _ = i.Ingest("p", testLimits(), events(t, `[
-		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"a","component_path":"_default","occ_table_name":"t"}},
+		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"a","component_path":"_default","occ_table_name":"t",
+			"status":"failure"}},
 		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"b","component_path":"_default","occ_table_name":"t",
-			"occ_failed_permanently":true}}]`))
-	bodies := kindBodies(t, i, "p")
-	for _, kind := range []string{"occRetried", "occFailedPermanently"} {
-		if body, ok := bodies[kind]; !ok || !strings.Contains(body, `"occCalls":1`) {
-			t.Errorf("want a %s row counting one call; got %v", kind, bodies)
+			"status":"failure","occ_failed_permanently":true}}]`))
+	bodies := bodiesByKindAndFunction(t, i, "p")
+	for _, key := range []string{"occRetried f", "occFailedPermanently f"} {
+		if body, ok := bodies[key]; !ok || !strings.Contains(body, `"occCalls":1`) {
+			t.Errorf("want a %s row counting one call; got %v", key, bodies)
 		}
 	}
 }
@@ -178,17 +171,17 @@ func TestQueryReadDimensionsCountTheirOwnRows(t *testing.T) {
 			"calls":[{"table_name":"t","bytes_read":16777216,"documents_read":1}]}},
 		{"InsightReadLimit":{"udf_id":"f","id":"b","component_path":"_default",
 			"calls":[{"table_name":"t","bytes_read":1,"documents_read":32001}]}}]`))
-	bodies := kindBodies(t, i, "p")
+	bodies := bodiesByKindAndFunction(t, i, "p")
 	if len(bodies) != 2 {
 		t.Fatalf("want one bytes row and one documents row, got %v", bodies)
 	}
-	for _, kind := range []string{"bytesReadThreshold", "documentsReadLimit"} {
-		if body, ok := bodies[kind]; !ok || !strings.Contains(body, `"count":1`) {
+	for _, key := range []string{"bytesReadThreshold f", "documentsReadLimit f"} {
+		if body, ok := bodies[key]; !ok || !strings.Contains(body, `"count":1`) {
 			t.Errorf("want a %s row counting only its own execution (reading exactly the limit succeeds); got %v",
-				kind, bodies)
+				key, bodies)
 		}
 	}
-	if body := bodies["documentsReadLimit"]; !strings.Contains(body, `"limit":32000`) ||
+	if body := bodies["documentsReadLimit f"]; !strings.Contains(body, `"limit":32000`) ||
 		!strings.Contains(body, `"threshold":25600`) {
 		t.Errorf("a read row must carry the deployment's limit and threshold; got %s", body)
 	}

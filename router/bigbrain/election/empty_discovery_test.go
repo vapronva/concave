@@ -23,30 +23,6 @@ func emptyDiscoveryController(t *testing.T, debounce int) (*Controller, *registr
 	return c, reg, &deploymentState{}
 }
 
-func TestReconcile_EmptyDiscoveryDebouncePublishesLeaderless(t *testing.T) {
-	t.Parallel()
-	const debounce = 3
-	c, reg, st := emptyDiscoveryController(t, debounce)
-	ctx := context.Background()
-	for i := 1; i < debounce; i++ {
-		c.reconcile(ctx, "dev", st)
-		if reg.Published("dev") {
-			t.Fatalf("tick %d < debounce %d: must not publish yet", i, debounce)
-		}
-	}
-	c.reconcile(ctx, "dev", st)
-	if !reg.Published("dev") {
-		t.Fatal("persistently empty discovery must publish explicit leaderless")
-	}
-	ev, ok := reg.Leader("dev")
-	if ok {
-		t.Fatal("published state must be leaderless")
-	}
-	if ev.Seq == 0 {
-		t.Fatal("leaderless publish must carry a non-zero seq")
-	}
-}
-
 func TestReconcile_EmptyDiscoveryDebounceClearsRetainedLeader(t *testing.T) {
 	t.Parallel()
 	const debounce = 3

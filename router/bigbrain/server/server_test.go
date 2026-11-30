@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"git.horse/vapronva/concave/router/bigbrain/insights"
@@ -88,24 +89,26 @@ func TestServer_LeaderStreamInitialEvent(t *testing.T) {
 
 func TestServer_LeaderStreamSkipsUnpublishedSnapshot(t *testing.T) {
 	t.Parallel()
-	reg, h := newTestServer(t)
-	reg.EnsureDeployment("dev", "convex-dev")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		reg.Update("dev", "backend-1", "http://10.0.0.2:3210")
-	}()
-	req := httptest.NewRequest(http.MethodGet, "/registry/deployments/dev/leader-stream", nil).WithContext(ctx)
-	rr := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), onFlush: cancel}
-	h.ServeHTTP(rr, req)
-	body := rr.Body.String()
-	if strings.Contains(body, `"leaderUrl":""`) {
-		t.Fatalf("stream emitted an unreconciled snapshot: %q", body)
-	}
-	if !strings.Contains(body, "http://10.0.0.2:3210") {
-		t.Fatalf("stream did not emit the first reconciled event, got: %q", body)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg, h := newTestServer(t)
+		reg.EnsureDeployment("dev", "convex-dev")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			synctest.Wait()
+			reg.Update("dev", "backend-1", "http://10.0.0.2:3210")
+		}()
+		req := httptest.NewRequest(http.MethodGet, "/registry/deployments/dev/leader-stream", nil).WithContext(ctx)
+		rr := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), onFlush: cancel}
+		h.ServeHTTP(rr, req)
+		body := rr.Body.String()
+		if strings.Contains(body, `"leaderUrl":""`) {
+			t.Fatalf("stream emitted an unreconciled snapshot: %q", body)
+		}
+		if !strings.Contains(body, "http://10.0.0.2:3210") {
+			t.Fatalf("stream did not emit the first reconciled event, got: %q", body)
+		}
+	})
 }
 
 func TestServer_ShutdownClosesLeaderStream(t *testing.T) {

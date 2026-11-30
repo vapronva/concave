@@ -41,7 +41,7 @@ func (p *FunrunProvider) GetMetricByName(
 	info provider.CustomMetricInfo,
 	metricSelector labels.Selector,
 ) (*custom_metrics.MetricValue, error) {
-	if info.Metric != MetricName || info.GroupResource != (schema.GroupResource{Resource: podsResource}) {
+	if info != funrunMetric() {
 		return nil, provider.NewMetricNotFoundError(info.GroupResource, info.Metric)
 	}
 	if !matchesUnlabeledMetric(metricSelector) {
@@ -69,11 +69,11 @@ func (p *FunrunProvider) GetMetricBySelector(
 	info provider.CustomMetricInfo,
 	metricSelector labels.Selector,
 ) (*custom_metrics.MetricValueList, error) {
-	if info.Metric != MetricName || info.GroupResource != (schema.GroupResource{Resource: podsResource}) {
+	if info != funrunMetric() {
 		return nil, provider.NewMetricNotFoundError(info.GroupResource, info.Metric)
 	}
 	if !matchesUnlabeledMetric(metricSelector) {
-		return &custom_metrics.MetricValueList{}, nil
+		return &custom_metrics.MetricValueList{Items: []custom_metrics.MetricValue{}}, nil
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -91,11 +91,15 @@ func (p *FunrunProvider) GetMetricBySelector(
 }
 
 func (p *FunrunProvider) ListAllMetrics() []provider.CustomMetricInfo {
-	return []provider.CustomMetricInfo{{
+	return []provider.CustomMetricInfo{funrunMetric()}
+}
+
+func funrunMetric() provider.CustomMetricInfo {
+	return provider.CustomMetricInfo{
 		GroupResource: schema.GroupResource{Resource: podsResource},
 		Namespaced:    true,
 		Metric:        MetricName,
-	}}
+	}
 }
 
 func matchesUnlabeledMetric(metricSelector labels.Selector) bool {

@@ -29,7 +29,8 @@ const (
 	DefaultInterval                   = 2 * time.Second
 	DefaultPromoteDebounce            = 3
 	DefaultFailbackStability          = 15 * time.Second
-	DefaultFailbackWarmthLagNs uint64 = 5_000_000_000
+	maxRepeatableTimestampCommitDelay = 5 * time.Second
+	DefaultFailbackWarmthLagNs        = uint64(2 * maxRepeatableTimestampCommitDelay)
 	DefaultActuationTimeout           = 30 * time.Second
 	unreachableLeaderGrace            = 60 * time.Second
 	leaseUnverifiedGrace              = 60 * time.Second
@@ -154,7 +155,10 @@ func (c *Controller) reconcile(ctx context.Context, name string, st *deploymentS
 	if ctx.Err() != nil {
 		return
 	}
-	now := time.Now()
+	c.step(ctx, name, ns, st, obs, time.Now())
+}
+
+func (c *Controller) step(ctx context.Context, name, ns string, st *deploymentState, obs []observation, now time.Time) {
 	c.logPollTransitions(ctx, name, st, obs)
 	c.rememberTransitions(st, obs, now)
 	dec := decide(obs, decideParams{
@@ -170,8 +174,8 @@ func (c *Controller) reconcile(ctx context.Context, name string, st *deploymentS
 			prior:           st.failback,
 		},
 	})
-	streak, emptyStreak, retain := c.commitState(st, dec, len(pods) == 0, now)
-	if len(pods) == 0 {
+	streak, emptyStreak, retain := c.commitState(st, dec, len(obs) == 0, now)
+	if len(obs) == 0 {
 		c.actEmptyDiscovery(ctx, name, ns, st, emptyStreak)
 		return
 	}

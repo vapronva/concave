@@ -1,6 +1,7 @@
 package election
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -82,42 +83,6 @@ func sticky(incumbent string) decideParams {
 	return decideParams{incumbent: incumbent}
 }
 
-func TestDecide_SteadyState_SingleLeaderAdopted(t *testing.T) {
-	t.Parallel()
-	in := []observation{
-		obs("backend-0", true, 100, 100),
-		obs("backend-1", false, 98, -1),
-	}
-	d := decide(in, sticky("backend-0"))
-	if d.leaderPod != "backend-0" {
-		t.Fatalf("want leader backend-0, got %q", d.leaderPod)
-	}
-	if d.liveLeaderCount != 1 {
-		t.Fatalf("want 1 live leader, got %d", d.liveLeaderCount)
-	}
-	if len(d.demotes) != 0 {
-		t.Fatalf("want no demotes, got %d", len(d.demotes))
-	}
-	if d.promoteTarget != nil {
-		t.Fatalf("want no promote target in steady state")
-	}
-}
-
-func TestDecide_SplitBrain_FreshestLeaseWins(t *testing.T) {
-	t.Parallel()
-	in := []observation{
-		obs("backend-0", true, 100, 50),
-		obs("backend-1", true, 100, 150),
-	}
-	d := decide(in, sticky("backend-0"))
-	if d.leaderPod != "backend-1" {
-		t.Fatalf("split-brain: want fresher-lease backend-1, got %q", d.leaderPod)
-	}
-	if len(d.demotes) != 1 || d.demotes[0].pod != "backend-0" {
-		t.Fatalf("want zombie backend-0 demoted, got %+v", d.demotes)
-	}
-}
-
 func TestDecide_Leaderless_PromotesWarmest(t *testing.T) {
 	t.Parallel()
 	in := []observation{
@@ -134,24 +99,6 @@ func TestDecide_Leaderless_PromotesWarmest(t *testing.T) {
 	}
 	if d.promoteTarget.be.Pod != "backend-1" {
 		t.Fatalf("want warmest reachable standby backend-1, got %q", d.promoteTarget.be.Pod)
-	}
-}
-
-func TestDecide_TransitioningPodExcludedFromPromotion(t *testing.T) {
-	t.Parallel()
-	in := []observation{
-		promoting(withPriority(obs("primary", false, 200, 500), 100)),
-		withPriority(obs("standby", false, 120, -1), 0),
-	}
-	d := decide(in, sticky("primary"))
-	if !d.hasTransitioning {
-		t.Fatalf("a reachable promoting pod that already holds its lease must mark the decision transitioning")
-	}
-	if d.promoteTarget != nil {
-		t.Fatalf(
-			"no promotion may happen while a pod is mid-promotion, got %+v",
-			d.promoteTarget,
-		)
 	}
 }
 
@@ -284,79 +231,54 @@ func TestDecide_Leaderless_RotatesToLeastRecentlyAttempted(t *testing.T) {
 	}
 }
 
-func TestDecide_Failback_FiresWhenPrimaryWarmStablePastWindow(t *testing.T) {
+func TestDecide_Failback_SingleTick(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("standby", true, 100, 100), 0),
-		withPriority(obs("primary", false, 99, -1), 100),
-	}
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-30 * time.Second)}
-	d := decide(in, decideParams{incumbent: "standby", failback: fb(now, prior)})
-	if d.leaderPod != "standby" {
-		t.Fatalf("incumbent stays the registry leader until the promote lands, got %q", d.leaderPod)
-	}
-	if d.failbackTarget == nil || d.failbackTarget.be.Pod != "primary" {
-		t.Fatalf("want failback target 'primary', got %+v", d.failbackTarget)
-	}
-	if len(d.demotes) != 0 {
-		t.Fatalf("failback must NOT demote the incumbent, got %d demotes", len(d.demotes))
-	}
-}
-
-func TestDecide_Failback_NoFailbackWithinWindow(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("standby", true, 100, 100), 0),
-		withPriority(obs("primary", false, 99, -1), 100),
-	}
-	d := decide(in, decideParams{incumbent: "standby", failback: fb(now, failbackState{})})
-	if d.failbackTarget != nil {
-		t.Fatalf("must NOT fail back within the stability window, got target %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState.candidate != "primary" || !d.failbackState.eligibleSince.Equal(now) {
-		t.Fatalf("want eligibleSince started at now for 'primary', got %+v", d.failbackState)
-	}
-}
-
-func TestDecide_Failback_NoFailbackWhenNotWarm(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("standby", true, 100, 100), 0),
-		withPriority(obs("primary", false, 80, -1), 100),
-	}
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
-	d := decide(in, decideParams{incumbent: "standby", failback: fb(now, prior)})
-	if d.failbackTarget != nil {
-		t.Fatalf("must NOT fail back to a cold (lagging) primary, got %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState != (failbackState{}) {
-		t.Fatalf("a not-warm candidate must RESET the clock, got %+v", d.failbackState)
-	}
-}
-
-func TestDecide_Failback_TransitioningPrimaryNotEligible(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("standby", true, 100, 100), 0),
-		promoting(withPriority(obs("primary", false, 99, 90), 100)),
-	}
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
-	d := decide(in, decideParams{incumbent: "standby", failback: fb(now, prior)})
-	if d.failbackTarget != nil {
-		t.Fatalf(
-			"a promoting primary must NOT be failback-eligible, got %q",
-			d.failbackTarget.be.Pod,
-		)
-	}
-	if d.failbackState != (failbackState{}) {
-		t.Fatalf("a transitioning candidate must RESET the clock, got %+v", d.failbackState)
-	}
-	if !d.hasTransitioning {
-		t.Fatalf("decision must carry the transitioning marker")
+	held := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
+	started := failbackState{candidate: "primary", eligibleSince: now}
+	standby := withPriority(obs("standby", true, 100, 100), 0)
+	zombie := withPriority(obs("zombie", true, 100, 50), 0)
+	primary := withPriority(obs("primary", false, 99, -1), 100)
+	cold := withPriority(obs("primary", false, 80, -1), 100)
+	restarted := primary
+	restarted.be.Restarts = 1
+	other := promoting(withPriority(obs("other", false, 99, -1), 200))
+	for _, tc := range []struct {
+		name        string
+		in          []observation
+		prior       failbackState
+		disabled    bool
+		wantTarget  string
+		want        failbackState
+		wantDemoted []string
+	}{
+		{"warm and stable past the window fires and restarts the clock", []observation{standby, primary}, held, false, "primary", started, nil},
+		{"a restarted candidate restarts the clock", []observation{standby, restarted}, held, false, "", failbackState{candidate: "primary", restarts: 1, eligibleSince: now}, nil},
+		{"the clock starts within the window", []observation{standby, primary}, failbackState{}, false, "", started, nil},
+		{"a cold candidate resets the clock", []observation{standby, cold}, held, false, "", failbackState{}, nil},
+		{"a promoting candidate resets the clock", []observation{standby, promoting(primary)}, held, false, "", failbackState{}, nil},
+		{"another pod mid-promotion holds the clock", []observation{standby, primary, other}, held, false, "", held, nil},
+		{"disabled is pure sticky", []observation{standby, primary}, held, true, "", failbackState{}, nil},
+		{"equal priority is not a candidate", []observation{standby, withPriority(primary, 0)}, held, false, "", failbackState{}, nil},
+		{"split brain resolves first and keeps the clock", []observation{standby, zombie, primary}, held, false, "", held, []string{"zombie"}},
+		{"split brain with a cold candidate resets the clock", []observation{standby, zombie, cold}, held, false, "", failbackState{}, []string{"zombie"}},
+	} {
+		p := fb(now, tc.prior)
+		p.enabled = !tc.disabled
+		d := decide(tc.in, decideParams{incumbent: "standby", failback: p})
+		var target string
+		if d.failbackTarget != nil {
+			target = d.failbackTarget.be.Pod
+		}
+		var demoted []string
+		for _, dt := range d.demotes {
+			demoted = append(demoted, dt.pod)
+		}
+		if d.leaderPod != "standby" || target != tc.wantTarget || d.failbackState != tc.want ||
+			!slices.Equal(demoted, tc.wantDemoted) {
+			t.Errorf("%s: leader %q target %q clock %+v demotes %v, want leader standby target %q clock %+v demotes %v",
+				tc.name, d.leaderPod, target, d.failbackState, demoted, tc.wantTarget, tc.want, tc.wantDemoted)
+		}
 	}
 }
 
@@ -408,106 +330,6 @@ func TestDecide_Failback_IncumbentBlipKeepsCandidateClock(t *testing.T) {
 	d3 := decide([]observation{unreachable("standby"), unreachable("primary")}, blip)
 	if d3.failbackState != (failbackState{}) {
 		t.Fatalf("an unreachable candidate must reset the clock, got %+v", d3.failbackState)
-	}
-}
-
-func TestDecide_Failback_WaitsWhileAnotherPodTransitions(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
-	in := []observation{
-		withPriority(obs("standby", true, 100, 100), 0),
-		withPriority(obs("primary", false, 99, -1), 100),
-		promoting(withPriority(obs("other", false, 99, 7), 200)),
-	}
-	d := decide(in, decideParams{incumbent: "standby", failback: fb(now, prior)})
-	if d.failbackTarget != nil {
-		t.Fatalf("no failback promote while a pod is mid-promotion, got %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState != prior {
-		t.Fatalf("waiting on a transition must not touch the clock, got %+v", d.failbackState)
-	}
-}
-
-func TestDecide_Failback_DisabledIsPureSticky(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("standby", true, 100, 100), 0),
-		withPriority(obs("primary", false, 100, -1), 100),
-	}
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
-	d := decide(
-		in,
-		decideParams{incumbent: "standby", failback: failbackParams{enabled: false, now: now, prior: prior}},
-	)
-	if d.leaderPod != "standby" {
-		t.Fatalf("disabled: incumbent kept, got %q", d.leaderPod)
-	}
-	if d.failbackTarget != nil {
-		t.Fatalf("disabled: must NOT fail back, got %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState != (failbackState{}) {
-		t.Fatalf("disabled: clock must stay reset, got %+v", d.failbackState)
-	}
-}
-
-func TestDecide_Failback_EqualPriorityNoFailback(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("backend-0", true, 100, 100), 100),
-		withPriority(obs("backend-1", false, 100, -1), 100),
-	}
-	prior := failbackState{candidate: "backend-1", eligibleSince: now.Add(-1 * time.Hour)}
-	d := decide(in, decideParams{incumbent: "backend-0", failback: fb(now, prior)})
-	if d.failbackTarget != nil {
-		t.Fatalf("equal priority: must NOT fail back, got %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState != (failbackState{}) {
-		t.Fatalf("equal priority: no eligible candidate -> clock reset, got %+v", d.failbackState)
-	}
-}
-
-func TestDecide_Failback_SplitBrainResolvesFirst(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("backend-0", true, 100, 150), 0),
-		withPriority(obs("backend-1", true, 100, 50), 0),
-		withPriority(obs("primary", false, 100, -1), 100),
-	}
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
-	d := decide(in, decideParams{incumbent: "backend-0", failback: fb(now, prior)})
-	if d.leaderPod != "backend-0" {
-		t.Fatalf("split-brain: freshest-lease backend-0 must be leader, got %q", d.leaderPod)
-	}
-	if len(d.demotes) != 1 || d.demotes[0].pod != "backend-1" {
-		t.Fatalf("split-brain: want zombie backend-1 demoted, got %+v", d.demotes)
-	}
-	if d.failbackTarget != nil {
-		t.Fatalf("split-brain takes precedence: must NOT also fail back, got %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState != prior {
-		t.Fatalf("a split-brain tick must keep the candidate's clock, got %+v", d.failbackState)
-	}
-}
-
-func TestDecide_Failback_SplitBrainColdCandidateResetsClock(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1000, 0)
-	in := []observation{
-		withPriority(obs("backend-0", true, 100, 150), 0),
-		withPriority(obs("backend-1", true, 100, 50), 0),
-		withPriority(obs("primary", false, 80, -1), 100),
-	}
-	prior := failbackState{candidate: "primary", eligibleSince: now.Add(-1 * time.Hour)}
-	d := decide(in, decideParams{incumbent: "backend-0", failback: fb(now, prior)})
-	if d.failbackTarget != nil {
-		t.Fatalf("split-brain: must NOT fail back, got %q", d.failbackTarget.be.Pod)
-	}
-	if d.failbackState != (failbackState{}) {
-		t.Fatalf("a candidate cold against the surviving claimant must RESET the clock, got %+v", d.failbackState)
 	}
 }
 

@@ -27,7 +27,6 @@ func (c *Controller) act(
 	c.demoteAll(ctx, name, d.demotes)
 	if d.failbackTarget != nil {
 		target := *d.failbackTarget
-		st.failback.eligibleSince = now
 		c.log.InfoContext(ctx, "election: failback: promoting higher-priority pod over incumbent",
 			"deployment", name, "promoting", target.be.Pod, "over", d.leaderPod,
 			"candidatePriority", target.be.Priority, "candidateLatestTs", target.status.LatestTS)
@@ -66,7 +65,7 @@ func (c *Controller) actLeaderless(
 		return
 	}
 	if d.promoteTarget == nil {
-		if !d.incumbentUnreachable {
+		if !d.keepIncumbent {
 			c.setLeader(name, st, "", "")
 		}
 		if d.hasTransitioning {
@@ -75,10 +74,12 @@ func (c *Controller) actLeaderless(
 			return
 		}
 		c.log.WarnContext(ctx, "election: leaderless and no promotable standby",
-			"deployment", name, "streak", streak, "keptUnreachableIncumbent", d.incumbentUnreachable)
+			"deployment", name, "streak", streak, "keptIncumbent", d.keepIncumbent)
 		return
 	}
-	c.setLeader(name, st, "", "")
+	if !d.keepIncumbent {
+		c.setLeader(name, st, "", "")
+	}
 	target := *d.promoteTarget
 	st.recordPromoteAttempt(target.be.Pod, now)
 	c.log.InfoContext(ctx, "election: promoting preferred warm standby",

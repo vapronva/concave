@@ -22,11 +22,11 @@ const (
 )
 
 const (
-	priorityLeaderDefault   = 100
-	priorityFollowerDefault = 0
+	priorityLeader   = 100
+	priorityFollower = 0
 )
 
-const BackendPort = 3210
+const backendPort = 3210
 
 type Backend struct {
 	Pod      string
@@ -77,7 +77,7 @@ func (c *Client) DiscoverBackends(ctx context.Context, ns, name string) ([]Backe
 		}
 		out = append(out, Backend{
 			Pod:      p.Name,
-			URL:      fmt.Sprintf("http://%s", net.JoinHostPort(p.Status.PodIP, strconv.Itoa(BackendPort))),
+			URL:      "http://" + net.JoinHostPort(p.Status.PodIP, strconv.Itoa(backendPort)),
 			Priority: priorityFor(p.Labels[labelRole]),
 			Restarts: backendRestarts(p),
 		})
@@ -97,9 +97,9 @@ func backendRestarts(p *corev1.Pod) int32 {
 
 func priorityFor(role string) int {
 	if role == "leader" {
-		return priorityLeaderDefault
+		return priorityLeader
 	}
-	return priorityFollowerDefault
+	return priorityFollower
 }
 
 func PodReady(p *corev1.Pod) bool {

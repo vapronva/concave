@@ -160,23 +160,17 @@ func shutdown(
 	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), actuationDrain)
 	defer drainCancel()
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		select {
-		case <-ctrlDone:
-		case <-drainCtx.Done():
-			log.Error("bigbrain: election shutdown timed out", "err", drainCtx.Err())
-		}
-	})
-	if metricsDone != nil {
-		wg.Go(func() {
-			select {
-			case <-metricsDone:
-			case <-drainCtx.Done():
-			}
-		})
+	select {
+	case <-ctrlDone:
+	case <-drainCtx.Done():
+		log.Error("bigbrain: election shutdown timed out", "err", drainCtx.Err())
 	}
-	wg.Wait()
+	if metricsDone != nil {
+		select {
+		case <-metricsDone:
+		case <-drainCtx.Done():
+		}
+	}
 }
 
 func startMetricsAPIServer(

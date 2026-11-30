@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 
@@ -41,26 +40,13 @@ func metricsServerPort(t *testing.T, body string) int {
 		_, _ = io.WriteString(w, body)
 	}))
 	t.Cleanup(srv.Close)
-	_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatalf("split host port: %v", err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		t.Fatalf("parse port: %v", err)
-	}
-	return port
-}
-
-func gaugesServerPort(t *testing.T) int {
-	t.Helper()
-	return metricsServerPort(t, "convex_funrun_isolate_busy_threads 12\nconvex_funrun_isolate_total_threads 24\n")
+	return srv.Listener.Addr().(*net.TCPAddr).Port
 }
 
 func cachedPods(prov *FunrunProvider, names ...types.NamespacedName) map[types.NamespacedName]bool {
 	out := make(map[types.NamespacedName]bool, len(names))
 	for _, name := range names {
-		_, err := prov.GetMetricByName(context.Background(), name, metricInfo(), labels.Everything())
+		_, err := prov.GetMetricByName(context.Background(), name, funrunMetric(), labels.Everything())
 		out[name] = err == nil
 	}
 	return out
@@ -68,7 +54,7 @@ func cachedPods(prov *FunrunProvider, names ...types.NamespacedName) map[types.N
 
 func TestScrapeAll_MergesAcrossNamespaces(t *testing.T) {
 	t.Parallel()
-	port := gaugesServerPort(t)
+	port := metricsServerPort(t, "convex_funrun_isolate_busy_threads 12\nconvex_funrun_isolate_total_threads 24\n")
 	cs := fake.NewClientset(funrunPod("ns1", "funrun-a", port), funrunPod("ns2", "funrun-b", port))
 	prov := NewProvider()
 	s := NewScraper(cs, []string{"ns1", "ns2"}, prov, time.Hour, slog.New(slog.DiscardHandler))
@@ -78,7 +64,7 @@ func TestScrapeAll_MergesAcrossNamespaces(t *testing.T) {
 	if got := cachedPods(prov, a, b); !got[a] || !got[b] {
 		t.Fatalf("both namespaces must be merged into the cache, got %v", got)
 	}
-	v, err := prov.GetMetricByName(context.Background(), a, metricInfo(), labels.Everything())
+	v, err := prov.GetMetricByName(context.Background(), a, funrunMetric(), labels.Everything())
 	if err != nil {
 		t.Fatalf("GetMetricByName: %v", err)
 	}

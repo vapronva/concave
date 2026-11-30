@@ -35,7 +35,6 @@ const (
 	listTimeout         = 5 * time.Second
 	scrapeBufferInitial = 64 * 1024
 	scrapeBufferMax     = 1 << 20
-	metricLineMinFields = 2
 )
 
 type Scraper struct {
@@ -127,7 +126,7 @@ func (s *Scraper) logTransitions(
 ) {
 	for pod, err := range failed {
 		if _, known := s.failing[pod]; !known {
-			s.log.WarnContext(ctx, "scraper: pod scrape failed; pod left out of the HPA average",
+			s.log.WarnContext(ctx, "scraper: pod scrape failed; sample omitted",
 				"namespace", pod.Namespace, "pod", pod.Name, "err", err)
 		}
 	}
@@ -227,19 +226,15 @@ func parsePromGauges(r io.Reader) (float64, float64, error) {
 		if !bytes.HasPrefix(line, []byte(isolateGaugePrefix)) {
 			continue
 		}
-		name, valStr, ok := cutMetricLine(string(line))
+		name, v, ok := parseSample(string(line))
 		if !ok {
 			continue
 		}
 		switch name {
 		case busyGauge:
-			if v, err := strconv.ParseFloat(valStr, 64); err == nil {
-				busy, haveBusy = v, true
-			}
+			busy, haveBusy = v, true
 		case totalGauge:
-			if v, err := strconv.ParseFloat(valStr, 64); err == nil {
-				total, haveTotal = v, true
-			}
+			total, haveTotal = v, true
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -251,14 +246,19 @@ func parsePromGauges(r io.Reader) (float64, float64, error) {
 	return busy, total, nil
 }
 
-func cutMetricLine(line string) (string, string, bool) {
-	fields := strings.Fields(line)
-	if len(fields) < metricLineMinFields {
-		return "", "", false
+func parseSample(line string) (string, float64, bool) {
+	end := strings.IndexAny(line, "{ \t")
+	if end < 0 {
+		return "", 0, false
 	}
-	name := fields[0]
-	if i := strings.IndexByte(name, '{'); i >= 0 {
-		name = name[:i]
+	rest := line[end:]
+	if rest[0] == '{' {
+		rest = rest[strings.LastIndexByte(rest, '}')+1:]
 	}
-	return name, fields[1], true
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", 0, false
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	return line[:end], v, err == nil
 }

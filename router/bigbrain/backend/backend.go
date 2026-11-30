@@ -35,8 +35,10 @@ type Client struct {
 }
 
 func New(tokens map[string]string) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // bigbrain never replaces http.DefaultTransport
+	tr.Proxy = nil
 	return &Client{
-		http:   &http.Client{CheckRedirect: noRedirect},
+		http:   &http.Client{CheckRedirect: noRedirect, Transport: tr},
 		dial:   (&net.Dialer{}).DialContext,
 		tokens: tokens,
 	}

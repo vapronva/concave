@@ -36,6 +36,11 @@ func TestRememberTransitions_UnreachableMidPromotionStaysTransitioning(t *testin
 	}
 	c.rememberTransitions(st, seen, now.Add(8*time.Second))
 	gone := []observation{unreachable("backend-1"), standby}
+	c.rememberTransitions(st, gone, now.Add(10*time.Second))
+	if !anyTransitioning(gone) {
+		t.Fatal("a pod observed promoting must stay transitioning through a blip")
+	}
+	gone = []observation{unreachable("backend-1"), standby}
 	c.rememberTransitions(st, gone, now.Add(8*time.Second+unreachableLeaderGrace))
 	if anyTransitioning(gone) {
 		t.Fatal("past the grace an unreachable pod is gone, not transitioning")
@@ -60,7 +65,7 @@ func TestPollAll_RefusedReleasesTransitionMemoryAndIncumbentHold(t *testing.T) {
 	if got[0].refused || !got[0].wasTransitioning {
 		t.Fatalf("a live process failing its poll keeps the transition memory, got %+v", got[0])
 	}
-	if !got[1].refused || got[1].wasTransitioning {
+	if _, held := st.transitioningSeen["dead"]; !got[1].refused || held {
 		t.Fatalf("a refused poll means the accepting process is gone and releases the memory, got %+v", got[1])
 	}
 	if !decide(got[:1], sticky("alive")).incumbentUnreachable {

@@ -88,7 +88,7 @@ func (s *Server) handleUsageIngest(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "usage body too large")
 			return
 		}
-		writeErr(w, http.StatusBadRequest, "invalid usage body")
+		writeErr(w, http.StatusServiceUnavailable, "usage body read failed")
 		return
 	}
 	var body struct {
@@ -209,24 +209,16 @@ func (s *Server) handleLeaderStream(w http.ResponseWriter, r *http.Request) {
 	if rc.Flush() != nil {
 		return
 	}
-	if s.reg.Published(name) {
-		ev, _ := s.reg.Leader(name)
-		if !emitFrame(w, rc, leaderFrame(ev)) {
-			return
-		}
-	}
 	keepalive := time.NewTicker(keepaliveInterval)
 	defer keepalive.Stop()
 	for {
 		select {
 		case <-s.done:
+			_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 			return
 		case <-r.Context().Done():
 			return
-		case ev, open := <-ch:
-			if !open {
-				return
-			}
+		case ev := <-ch:
 			if !emitFrame(w, rc, leaderFrame(ev)) {
 				return
 			}

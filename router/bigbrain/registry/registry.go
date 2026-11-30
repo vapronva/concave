@@ -11,7 +11,6 @@ type deployment struct {
 	leaderPod string
 	leaderURL string
 	seq       uint64
-	published bool
 }
 
 type Registry struct {
@@ -86,15 +85,14 @@ func (r *Registry) Update(name, leaderPod, leaderURL string) {
 	if !ok {
 		return
 	}
-	changed := d.leaderPod != leaderPod || d.leaderURL != leaderURL || !d.published
+	changed := d.leaderPod != leaderPod || d.leaderURL != leaderURL || d.seq == 0
 	d.leaderPod = leaderPod
 	d.leaderURL = leaderURL
-	d.published = true
 	if !changed {
 		return
 	}
 	d.seq++
-	ev := LeaderEvent{Name: name, LeaderPod: leaderPod, LeaderURL: leaderURL, Seq: d.seq, Epoch: r.epoch}
+	ev := r.event(name, d)
 	for ch := range r.subs[name] {
 		select {
 		case ch <- ev:
@@ -118,21 +116,25 @@ func (r *Registry) Leader(name string) (LeaderEvent, bool) {
 	if !present {
 		return LeaderEvent{Name: name, Epoch: r.epoch}, false
 	}
-	ev := LeaderEvent{Name: name, LeaderPod: d.leaderPod, LeaderURL: d.leaderURL, Seq: d.seq, Epoch: r.epoch}
-	return ev, d.leaderURL != ""
+	return r.event(name, d), d.leaderURL != ""
+}
+
+func (r *Registry) event(name string, d *deployment) LeaderEvent {
+	return LeaderEvent{Name: name, LeaderPod: d.leaderPod, LeaderURL: d.leaderURL, Seq: d.seq, Epoch: r.epoch}
 }
 
 func (r *Registry) Published(name string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	d, ok := r.deps[name]
-	return ok && d.published
+	return ok && d.seq != 0
 }
 
 func (r *Registry) Subscribe(name string) (<-chan LeaderEvent, func(), bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.deps[name]; !ok {
+	d, ok := r.deps[name]
+	if !ok {
 		return nil, nil, false
 	}
 	if len(r.subs[name]) >= maxSubscribersPerDeployment {
@@ -143,15 +145,13 @@ func (r *Registry) Subscribe(name string) (<-chan LeaderEvent, func(), bool) {
 		r.subs[name] = make(map[chan LeaderEvent]struct{})
 	}
 	r.subs[name][ch] = struct{}{}
+	if d.seq != 0 {
+		ch <- r.event(name, d)
+	}
 	cancel := func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		set := r.subs[name]
-		if _, present := set[ch]; !present {
-			return
-		}
-		delete(set, ch)
-		close(ch)
+		delete(r.subs[name], ch)
 	}
 	return ch, cancel, true
 }

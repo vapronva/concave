@@ -16,6 +16,7 @@ type decision struct {
 	leaderURL            string
 	liveLeaderCount      int
 	incumbentUnreachable bool
+	keepIncumbent        bool
 	hasTransitioning     bool
 	promoteTarget        *observation
 	demotes              []demoteTarget
@@ -33,20 +34,25 @@ func isLiveLeaderClaim(o observation, grace time.Duration) bool {
 	if !o.reach || !o.status.IsLeader {
 		return false
 	}
-	if grace <= 0 || o.status.LeaseUnverifiedSecs == nil {
+	if o.status.LeaseUnverifiedSecs == nil {
 		return true
 	}
-	return *o.status.LeaseUnverifiedSecs <= uint64(grace/time.Second)
+	return *o.status.LeaseUnverifiedSecs <= uint64(grace/time.Second) //nolint:gosec // grace is never negative
 }
 
-func claimedLeaders(obs []observation, grace time.Duration) []observation {
-	var out []observation
+func creditedLeader(obs []observation, grace time.Duration) (observation, int) {
+	var leader observation
+	claims := 0
 	for _, o := range obs {
-		if isLiveLeaderClaim(o, grace) {
-			out = append(out, o)
+		if !isLiveLeaderClaim(o, grace) {
+			continue
 		}
+		if claims == 0 || betterLeader(o, leader) {
+			leader = o
+		}
+		claims++
 	}
-	return out
+	return leader, claims
 }
 
 func isTransitioning(o observation) bool {
@@ -64,27 +70,14 @@ func isPromotable(o observation) bool {
 	return o.reach && !o.status.IsLeader && !isTransitioning(o) && o.status.TailerHealthy
 }
 
-func incumbentDiscoveredUnreachable(obs []observation, incumbent string, published bool) bool {
-	unknown := incumbent == "" && !published
-	for _, o := range obs {
-		if o.reach || o.refused {
-			continue
-		}
-		if unknown || o.be.Pod == incumbent {
-			return true
-		}
-	}
-	return false
+func mayBeIncumbent(o observation, incumbent string, published bool) bool {
+	return o.be.Pod == incumbent || incumbent == "" && !published
 }
 
-func pickLeader(claims []observation) observation {
-	best := claims[0]
-	for _, o := range claims[1:] {
-		if betterLeader(o, best) {
-			best = o
-		}
-	}
-	return best
+func incumbentDiscoveredUnreachable(obs []observation, incumbent string, published bool) bool {
+	return slices.ContainsFunc(obs, func(o observation) bool {
+		return !o.reach && !o.refused && mayBeIncumbent(o, incumbent, published)
+	})
 }
 
 func betterLeader(a, b observation) bool {
@@ -163,14 +156,17 @@ type decideParams struct {
 }
 
 func decide(obs []observation, p decideParams) decision {
-	claims := claimedLeaders(obs, p.leaseUnverifiedGrace)
+	leader, claims := creditedLeader(obs, p.leaseUnverifiedGrace)
 	d := decision{
-		liveLeaderCount:  len(claims),
+		liveLeaderCount:  claims,
 		hasTransitioning: anyTransitioning(obs),
 	}
-	if len(claims) == 0 {
+	if claims == 0 {
 		d.failbackState = retainedFailback(obs, p.failback.prior)
 		d.incumbentUnreachable = incumbentDiscoveredUnreachable(obs, p.incumbent, p.published)
+		d.keepIncumbent = d.incumbentUnreachable || slices.ContainsFunc(obs, func(o observation) bool {
+			return mayBeIncumbent(o, p.incumbent, p.published) && o.reach && o.status.IsLeader
+		})
 		if d.hasTransitioning {
 			return d
 		}
@@ -179,7 +175,6 @@ func decide(obs []observation, p decideParams) decision {
 		}
 		return d
 	}
-	leader := pickLeader(claims)
 	d.leaderPod, d.leaderURL = leader.be.Pod, leader.be.URL
 	for _, o := range obs {
 		if o.be.Pod == leader.be.Pod {
@@ -191,17 +186,19 @@ func decide(obs []observation, p decideParams) decision {
 	}
 	fb, st := evaluateFailback(obs, leader, p.failback)
 	d.failbackState = st
-	if len(claims) == 1 && !d.hasTransitioning {
+	if fb != nil && claims == 1 && !d.hasTransitioning {
 		d.failbackTarget = fb
+		d.failbackState.eligibleSince = p.failback.now
 	}
 	return d
 }
 
+func (s failbackState) tracks(o observation) bool {
+	return o.be.Pod == s.candidate && o.be.Restarts == s.restarts
+}
+
 func retainedFailback(obs []observation, prior failbackState) failbackState {
-	isCandidate := func(o observation) bool {
-		return o.be.Pod == prior.candidate && o.be.Restarts == prior.restarts && isPromotable(o)
-	}
-	if slices.ContainsFunc(obs, isCandidate) {
+	if slices.ContainsFunc(obs, func(o observation) bool { return prior.tracks(o) && isPromotable(o) }) {
 		return prior
 	}
 	return failbackState{}
@@ -220,7 +217,7 @@ func evaluateFailback(
 		return nil, failbackState{}
 	}
 	since := p.now
-	if p.prior.candidate == cand.be.Pod && p.prior.restarts == cand.be.Restarts && !p.prior.eligibleSince.IsZero() {
+	if p.prior.tracks(cand) && !p.prior.eligibleSince.IsZero() {
 		since = p.prior.eligibleSince
 	}
 	st := failbackState{candidate: cand.be.Pod, restarts: cand.be.Restarts, eligibleSince: since}

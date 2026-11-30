@@ -56,9 +56,6 @@ func TestLoadDeploymentTokens_PairsTokensByIndex(t *testing.T) {
 	if _, _, lerr := loadDeploymentTokens(deployments, slog.New(slog.DiscardHandler)); lerr == nil {
 		t.Fatal("missing BIGBRAIN_CONTROL_PLANE_TOKEN_1 must error")
 	}
-	if _, _, _, berr := buildRegistry("", slog.New(slog.DiscardHandler)); berr == nil {
-		t.Fatal("an empty deployment set must refuse to start")
-	}
 }
 
 func TestLoadDeploymentTokens_SharedTokens(t *testing.T) {

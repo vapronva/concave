@@ -6,20 +6,11 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/custom-metrics-apiserver/pkg/provider"
 )
-
-func metricInfo() provider.CustomMetricInfo {
-	return provider.CustomMetricInfo{
-		GroupResource: schema.GroupResource{Resource: podsResource},
-		Namespaced:    true,
-		Metric:        MetricName,
-	}
-}
 
 func TestProviderReplaceWithEmptyClearsCache(t *testing.T) {
 	t.Parallel()
@@ -28,18 +19,18 @@ func TestProviderReplaceWithEmptyClearsCache(t *testing.T) {
 	p.replace(map[types.NamespacedName]podSample{
 		pod: {labels: labels.Set{}, value: milliPercent(42), ts: time.Now()},
 	})
-	if _, err := p.GetMetricByName(context.Background(), pod, metricInfo(), labels.Everything()); err != nil {
+	if _, err := p.GetMetricByName(context.Background(), pod, funrunMetric(), labels.Everything()); err != nil {
 		t.Fatalf("fresh sample must be served: %v", err)
 	}
 	p.replace(map[types.NamespacedName]podSample{})
-	if _, err := p.GetMetricByName(context.Background(), pod, metricInfo(), labels.Everything()); err == nil {
+	if _, err := p.GetMetricByName(context.Background(), pod, funrunMetric(), labels.Everything()); err == nil {
 		t.Fatal("a fully failed scrape cycle must clear the cache, not freeze it")
 	}
 	list, err := p.GetMetricBySelector(
 		context.Background(),
 		"ns",
 		labels.Everything(),
-		metricInfo(),
+		funrunMetric(),
 		labels.Everything(),
 	)
 	if err != nil {
@@ -76,30 +67,10 @@ func TestProviderRejectsNonPodResource(t *testing.T) {
 	}
 }
 
-func TestHealthPortPrefersNamedContainerPort(t *testing.T) {
-	t.Parallel()
-	pod := &corev1.Pod{
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Ports: []corev1.ContainerPort{
-					{Name: "grpc", ContainerPort: 8090},
-					{Name: "health", ContainerPort: 9999},
-				},
-			}},
-		},
-	}
-	if got := healthPort(pod); got != 9999 {
-		t.Fatalf("named health port: want 9999, got %d", got)
-	}
-	if got := healthPort(&corev1.Pod{}); got != funrunHealthPort {
-		t.Fatalf("fallback: want %d, got %d", funrunHealthPort, got)
-	}
-}
-
 func TestParsePromGauges(t *testing.T) {
 	t.Parallel()
 	body := `# HELP convex_funrun_isolate_busy_threads busy
-convex_funrun_isolate_busy_threads{instance="x"} 12
+convex_funrun_isolate_busy_threads{instance_name="eu 2 west"} 12
 convex_funrun_isolate_total_threads 256
 `
 	busy, total, err := parsePromGauges(strings.NewReader(body))

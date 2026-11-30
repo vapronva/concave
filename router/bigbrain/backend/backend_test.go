@@ -74,10 +74,13 @@ func TestLeadership_DecodesLeaseAndNullLease(t *testing.T) {
 		body     string
 		isLeader bool
 		hasLease bool
+		role     string
+		tailer   bool
+		unverif  bool
 	}{
-		{`{"is_leader":true,"latest_ts":42,"lease_ts":99}`, true, true},
-		{`{"is_leader":true,"latest_ts":43,"lease_ts":null}`, true, false},
-		{`{"is_leader":false,"latest_ts":44,"lease_ts":null}`, false, false},
+		{`{"role":"leader","is_leader":true,"lease_ts":99,"lease_unverified_secs":3,"latest_ts":42,"tailer_healthy":null}`, true, true, "leader", false, true},
+		{`{"role":"leader","is_leader":true,"lease_ts":null,"lease_unverified_secs":null,"latest_ts":43,"tailer_healthy":null}`, true, false, "leader", false, false},
+		{`{"role":"follower","is_leader":false,"lease_ts":null,"lease_unverified_secs":null,"latest_ts":44,"tailer_healthy":true}`, false, false, "follower", true, false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, tc.body)
@@ -90,7 +93,8 @@ func TestLeadership_DecodesLeaseAndNullLease(t *testing.T) {
 		if l.LatestTS == 0 {
 			t.Fatalf("latest_ts not decoded from %s", tc.body)
 		}
-		if l.IsLeader != tc.isLeader || (l.LeaseTS != nil) != tc.hasLease {
+		if l.IsLeader != tc.isLeader || (l.LeaseTS != nil) != tc.hasLease || l.Role != tc.role ||
+			l.TailerHealthy != tc.tailer || (l.LeaseUnverifiedSecs != nil) != tc.unverif {
 			t.Fatalf("unexpected leader/lease combination from %s: %+v", tc.body, l)
 		}
 	}

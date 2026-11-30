@@ -4,8 +4,8 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"sort"
+	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -21,10 +21,6 @@ const (
 	kindBytesReadThreshold     = "bytesReadThreshold"
 	kindDocumentsReadLimit     = "documentsReadLimit"
 	kindDocumentsReadThreshold = "documentsReadThreshold"
-	fieldRequestID             = "request_id"
-	fieldOCCRetryCount         = "occ_retry_count"
-	fieldCalls                 = "calls"
-	fieldSuccess               = "success"
 )
 
 var (
@@ -61,7 +57,8 @@ type ReadLimits struct {
 }
 
 func (l ReadLimits) valid() bool {
-	return l.Documents > 0 && l.Bytes > 0 && l.WarningRatio > 0 && l.WarningRatio <= 1
+	return l.Documents > 0 && l.Bytes > 0 && l.WarningRatio > 0 && l.WarningRatio <= 1 &&
+		float64(max(l.Documents, l.Bytes))*l.WarningRatio < math.MaxInt64
 }
 
 func (l ReadLimits) threshold(limit int) int {
@@ -69,18 +66,23 @@ func (l ReadLimits) threshold(limit int) int {
 }
 
 type Insights struct {
-	memMu sync.Mutex
-	mem   map[string]*deploymentRows
-	cap   int
+	mu          sync.Mutex
+	deployments map[string]*deploymentRows
+	ringCap     int
 }
 
 type deploymentRows struct {
-	byKind map[string][]Row
+	groups map[groupKey][]Row
+	n      int
 	limits ReadLimits
 }
 
+type groupKey struct {
+	kind, udfID, comp, table string
+}
+
 func New(ringCap int) *Insights {
-	return &Insights{mem: make(map[string]*deploymentRows), cap: ringCap}
+	return &Insights{deployments: make(map[string]*deploymentRows), ringCap: ringCap}
 }
 
 type Event struct {
@@ -119,16 +121,16 @@ func (i *Insights) Ingest(deployment string, limits ReadLimits, events []Event) 
 		return 0, ErrBadReadLimits
 	}
 	rows := makeRows(events)
-	i.memMu.Lock()
-	defer i.memMu.Unlock()
-	dep := i.mem[deployment]
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	dep := i.deployments[deployment]
 	if dep == nil {
-		dep = &deploymentRows{byKind: make(map[string][]Row)}
-		i.mem[deployment] = dep
+		dep = &deploymentRows{groups: make(map[groupKey][]Row)}
+		i.deployments[deployment] = dep
 	}
 	dep.limits = limits
 	for _, r := range rows {
-		dep.push(r, i.cap)
+		dep.push(r, i.ringCap)
 	}
 	return len(rows), nil
 }
@@ -173,100 +175,119 @@ func (e execution) row(kind string) Row {
 	}
 }
 
-func (d *deploymentRows) len() int {
-	n := 0
-	for _, rows := range d.byKind {
-		n += len(rows)
-	}
-	return n
+func (r Row) key() groupKey {
+	return groupKey{r.Kind, r.UDFID, cmp.Or(r.ComponentPath, rootComponent), r.OCCTableName}
 }
 
 func (d *deploymentRows) push(r Row, ringCap int) {
-	if d.len() >= ringCap {
-		evict := r.Kind
-		for kind, rows := range d.byKind {
-			if len(rows) > len(d.byKind[evict]) {
-				evict = kind
-			}
-		}
-		rows := d.byKind[evict]
-		rows[0] = Row{}
-		d.byKind[evict] = rows[1:]
+	key := r.key()
+	if d.n >= ringCap {
+		d.evictOldestAtShare()
 	}
-	d.byKind[r.Kind] = append(d.byKind[r.Kind], r)
+	d.groups[key] = append(d.groups[key], r)
+	d.n++
 }
 
-func (i *Insights) rows(deployment string, fromMs, toMs int64) ([]Row, ReadLimits) {
-	i.memMu.Lock()
-	defer i.memMu.Unlock()
-	dep := i.mem[deployment]
+func (d *deploymentRows) evictOldestAtShare() {
+	var oldest []Row
+	var key groupKey
+	for k, rows := range d.groups {
+		if len(rows)*len(d.groups) >= d.n && (oldest == nil || rows[0].TS.Before(oldest[0].TS)) {
+			oldest, key = rows, k
+		}
+	}
+	oldest[0] = Row{}
+	if len(oldest) == 1 {
+		delete(d.groups, key)
+	} else {
+		d.groups[key] = oldest[1:]
+	}
+	d.n--
+}
+
+func (i *Insights) groupsBetween(deployment string, fromMs, toMs int64) (map[groupKey][]Row, ReadLimits) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	dep := i.deployments[deployment]
 	if dep == nil {
 		return nil, ReadLimits{}
 	}
-	out := make([]Row, 0, dep.len())
-	for _, rows := range dep.byKind {
+	out := make(map[groupKey][]Row, len(dep.groups))
+	for key, rows := range dep.groups {
 		for _, r := range rows {
 			if ms := r.TS.UnixMilli(); ms >= fromMs && ms < toMs {
-				out = append(out, r)
+				out[key] = append(out[key], r)
 			}
 		}
 	}
 	return out, dep.limits
 }
 
-func (i *Insights) Query(deployment, fromDate, toDate string) ([][]any, error) {
-	from, err := time.Parse("2006-01-02", fromDate)
+func (i *Insights) Query(deployment, fromDate, toDate string) ([][]string, error) {
+	fromMs, toMs, err := parseRange(fromDate, toDate)
 	if err != nil {
-		return nil, ErrBadDate
+		return nil, err
 	}
-	to, err := time.Parse("2006-01-02", toDate)
-	if err != nil {
-		return nil, ErrBadDate
-	}
-	fromMs := from.UTC().UnixMilli()
-	toMs := to.UTC().Add(inclusiveEndHours * time.Hour).UnixMilli()
-	if fromMs >= toMs {
-		return nil, ErrBadDateRange
-	}
-	rows, limits := i.rows(deployment, fromMs, toMs)
-	out := append(aggregateOCC(rows), aggregateRead(rows, limits)...)
-	sort.Slice(out, func(a, b int) bool { return rowLess(out[a], out[b]) })
+	groups, limits := i.groupsBetween(deployment, fromMs, toMs)
+	out := aggregate(groups, limits)
+	slices.SortFunc(out, slices.Compare)
 	return out, nil
 }
 
-func rowLess(a, b []any) bool {
-	for i := range min(len(a), len(b)) {
-		as, bs := fmt.Sprint(a[i]), fmt.Sprint(b[i])
-		if as != bs {
-			return as < bs
-		}
+func parseRange(fromDate, toDate string) (int64, int64, error) {
+	from, err := time.Parse(time.DateOnly, fromDate)
+	if err != nil {
+		return 0, 0, ErrBadDate
 	}
-	return len(a) < len(b)
+	to, err := time.Parse(time.DateOnly, toDate)
+	if err != nil {
+		return 0, 0, ErrBadDate
+	}
+	fromMs := from.UnixMilli()
+	toMs := to.Add(inclusiveEndHours * time.Hour).UnixMilli()
+	if fromMs >= toMs {
+		return 0, 0, ErrBadDateRange
+	}
+	return fromMs, toMs, nil
 }
 
-func aggregateOCC(rows []Row) [][]any {
-	groups := groupByOCC(rows)
-	out := make([][]any, 0, len(groups))
+func aggregate(groups map[groupKey][]Row, limits ReadLimits) [][]string {
+	dims := readDimensions(limits)
+	out := make([][]string, 0, len(groups))
 	for key, grp := range groups {
-		out = append(out, buildOCCRow(key.udfID, key.comp, key.table, key.kind, grp))
+		if key.kind != kindRead {
+			out = append(out, occRow(key, grp))
+			continue
+		}
+		for _, dim := range dims {
+			if row, ok := dim.row(key, grp); ok {
+				out = append(out, row)
+			}
+		}
 	}
 	return out
 }
 
-func buildOCCRow(udfID, comp, occTable, kind string, grp []Row) []any {
-	hourly := bucket(grp)
-	sort.Slice(grp, func(i, j int) bool { return grp[i].TS.After(grp[j].TS) })
-	occCalls := len(grp)
-	if len(grp) > maxRecentPerGroup {
-		grp = grp[:maxRecentPerGroup]
+func occRow(key groupKey, grp []Row) []string {
+	body := map[string]any{
+		"occCalls":     len(grp),
+		"hourlyCounts": bucket(grp),
+		"recentEvents": occRecent(mostRecent(grp)),
 	}
-	recent := make([]map[string]any, 0, len(grp))
-	for _, r := range grp {
+	if key.table != "" {
+		body["occTableName"] = key.table
+	}
+	return []string{key.kind, key.udfID, key.comp, string(mustJSON(body))}
+}
+
+func occRecent(rows []Row) []map[string]any {
+	recent := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
 		rec := map[string]any{
-			"timestamp":        r.TS.UTC().Format(time.RFC3339Nano),
-			"id":               r.ExecutionID,
-			fieldRequestID:     r.RequestID,
-			fieldOCCRetryCount: r.OCCRetryCount,
+			"timestamp":       r.TS.UTC().Format(time.RFC3339Nano),
+			"id":              r.ExecutionID,
+			"request_id":      r.RequestID,
+			"occ_retry_count": r.OCCRetryCount,
 		}
 		if r.OCCDocumentID != "" {
 			rec["occ_document_id"] = r.OCCDocumentID
@@ -276,59 +297,7 @@ func buildOCCRow(udfID, comp, occTable, kind string, grp []Row) []any {
 		}
 		recent = append(recent, rec)
 	}
-	body := map[string]any{
-		"occCalls":     occCalls,
-		"hourlyCounts": hourly,
-		"recentEvents": recent,
-	}
-	if occTable != "" {
-		body["occTableName"] = occTable
-	}
-	return []any{kind, udfID, comp, string(mustJSON(body))}
-}
-
-type occKey struct {
-	udfID, comp, table, kind string
-}
-
-func groupByOCC(rows []Row) map[occKey][]Row {
-	g := make(map[occKey][]Row)
-	for _, r := range rows {
-		if r.Kind == kindRead {
-			continue
-		}
-		key := occKey{r.UDFID, cmp.Or(r.ComponentPath, rootComponent), r.OCCTableName, r.Kind}
-		g[key] = append(g[key], r)
-	}
-	return g
-}
-
-func aggregateRead(rows []Row, limits ReadLimits) [][]any {
-	groups := groupByRead(rows)
-	out := make([][]any, 0)
-	for key, grp := range groups {
-		udfID, comp := key.udfID, key.comp
-		bytes := readDimension{
-			limit:         limits.Bytes,
-			threshold:     limits.threshold(limits.Bytes),
-			measure:       bytesRead,
-			kindLimit:     kindBytesReadLimit,
-			kindThreshold: kindBytesReadThreshold,
-		}
-		docs := readDimension{
-			limit:         limits.Documents,
-			threshold:     limits.threshold(limits.Documents),
-			measure:       documentsRead,
-			kindLimit:     kindDocumentsReadLimit,
-			kindThreshold: kindDocumentsReadThreshold,
-		}
-		for _, dim := range []readDimension{bytes, docs} {
-			if row, ok := dim.row(udfID, comp, grp); ok {
-				out = append(out, row)
-			}
-		}
-	}
-	return out
+	return recent
 }
 
 type readDimension struct {
@@ -339,7 +308,23 @@ type readDimension struct {
 	kindThreshold string
 }
 
-func (d readDimension) row(udfID, comp string, grp []Row) ([]any, bool) {
+func readDimensions(limits ReadLimits) []readDimension {
+	return []readDimension{{
+		limit:         limits.Bytes,
+		threshold:     limits.threshold(limits.Bytes),
+		measure:       bytesRead,
+		kindLimit:     kindBytesReadLimit,
+		kindThreshold: kindBytesReadThreshold,
+	}, {
+		limit:         limits.Documents,
+		threshold:     limits.threshold(limits.Documents),
+		measure:       documentsRead,
+		kindLimit:     kindDocumentsReadLimit,
+		kindThreshold: kindDocumentsReadThreshold,
+	}}
+}
+
+func (d readDimension) row(key groupKey, grp []Row) ([]string, bool) {
 	var rows []Row
 	peak := 0
 	for _, r := range grp {
@@ -357,20 +342,19 @@ func (d readDimension) row(udfID, comp string, grp []Row) ([]any, bool) {
 	if peak > d.limit {
 		kind = d.kindLimit
 	}
-	count := len(rows)
-	hourly := bucket(rows)
-	sort.Slice(rows, func(i, j int) bool { return rows[i].TS.After(rows[j].TS) })
-	if len(rows) > maxRecentPerGroup {
-		rows = rows[:maxRecentPerGroup]
-	}
 	body := map[string]any{
-		"count":        count,
+		"count":        len(rows),
 		"limit":        d.limit,
 		"threshold":    d.threshold,
-		"hourlyCounts": hourly,
-		"recentEvents": readRecent(rows),
+		"hourlyCounts": bucket(rows),
+		"recentEvents": readRecent(mostRecent(rows)),
 	}
-	return []any{kind, udfID, comp, string(mustJSON(body))}, true
+	return []string{kind, key.udfID, key.comp, string(mustJSON(body))}, true
+}
+
+func mostRecent(rows []Row) []Row {
+	slices.SortFunc(rows, func(a, b Row) int { return b.TS.Compare(a.TS) })
+	return rows[:min(len(rows), maxRecentPerGroup)]
 }
 
 func bytesRead(r Row) int {
@@ -397,30 +381,14 @@ func readRecent(grp []Row) []map[string]any {
 			succ = *r.Success
 		}
 		recent = append(recent, map[string]any{
-			"timestamp":    r.TS.UTC().Format(time.RFC3339Nano),
-			"id":           r.ExecutionID,
-			fieldRequestID: r.RequestID,
-			fieldCalls:     r.Calls,
-			fieldSuccess:   succ,
+			"timestamp":  r.TS.UTC().Format(time.RFC3339Nano),
+			"id":         r.ExecutionID,
+			"request_id": r.RequestID,
+			"calls":      r.Calls,
+			"success":    succ,
 		})
 	}
 	return recent
-}
-
-type readKey struct {
-	udfID, comp string
-}
-
-func groupByRead(rows []Row) map[readKey][]Row {
-	g := make(map[readKey][]Row)
-	for _, r := range rows {
-		if r.Kind != kindRead {
-			continue
-		}
-		key := readKey{r.UDFID, cmp.Or(r.ComponentPath, rootComponent)}
-		g[key] = append(g[key], r)
-	}
-	return g
 }
 
 func bucket(rows []Row) []hourlyCount {
@@ -432,7 +400,7 @@ func bucket(rows []Row) []hourlyCount {
 	for hour, count := range counts {
 		out = append(out, hourlyCount{Hour: hour, Count: count})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Hour < out[j].Hour })
+	slices.SortFunc(out, func(a, b hourlyCount) int { return cmp.Compare(a.Hour, b.Hour) })
 	return out
 }
 
