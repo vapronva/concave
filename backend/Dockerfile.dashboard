@@ -15,9 +15,9 @@ RUN echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 && \
       apt-get install --assume-yes --no-install-recommends build-essential curl git python3 perl && \
       rm --recursive --force /var/lib/apt/lists/*
 
-ARG UV_VERSION=0.13.8
+ARG UV_VERSION=0.13.10
 
-ARG UV_SHA256=5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91
+ARG UV_SHA256=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
 
 RUN <<EOF
 set -o errexit -o nounset -o xtrace
@@ -47,11 +47,7 @@ RUN PATCHES_DIR=/tmp/patches/backend UPSTREAM_PIN=/tmp/patches/UPSTREAM bash /tm
 
 ARG MIRROR_NPM_URL=""
 
-ARG MIRROR_PYPI_URL=""
-
 RUN [ -z "${MIRROR_NPM_URL}" ] || printf 'registry=%s\n' "${MIRROR_NPM_URL%/}/" | tee /root/.npmrc >> npm-packages/.npmrc
-
-RUN [ -z "${MIRROR_PYPI_URL}" ] || { mkdir --parents /root/.config/uv && printf '[[index]]\nurl = "%s/"\ndefault = true\n' "${MIRROR_PYPI_URL%/}" > /root/.config/uv/uv.toml; }
 
 RUN --mount=type=cache,target=/root/.npm npm ci --prefix scripts/
 
@@ -69,7 +65,7 @@ ARG NEXT_PUBLIC_LOAD_MONACO_INTERNALLY="true"
 ENV NEXT_PUBLIC_LOAD_MONACO_INTERNALLY=${NEXT_PUBLIC_LOAD_MONACO_INTERNALLY}
 
 
-RUN --mount=type=cache,target=/root/.cache/uv turbo run build --filter=dashboard-self-hosted...
+RUN turbo run build --filter=dashboard-self-hosted...
 
 FROM docker.io/library/node:24.22.3-trixie-slim
 

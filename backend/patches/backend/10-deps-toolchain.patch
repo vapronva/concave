@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index cc007b79d..3ac1c399c 100644
+index 2d191752f..f20dc6a10 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -4630,6 +4630,8 @@ dependencies = [
+@@ -4610,6 +4610,8 @@ dependencies = [
   "anyhow",
   "async-trait",
   "async_lru",
@@ -11,7 +11,7 @@ index cc007b79d..3ac1c399c 100644
   "common",
   "convex_sync_types",
   "database",
-@@ -4644,17 +4646,65 @@ dependencies = [
+@@ -4624,19 +4626,68 @@ dependencies = [
   "model",
   "moka",
   "parking_lot",
@@ -22,16 +22,16 @@ index cc007b79d..3ac1c399c 100644
   "rand 0.9.4",
   "runtime",
 + "search",
-+ "storage",
-+ "tokio",
-+ "tokio-stream",
+  "storage",
+  "tokio",
+  "tokio-stream",
 + "tonic",
 + "tracing",
-+ "udf",
-+ "usage_tracking",
-+ "value",
-+]
-+
+  "udf",
+  "usage_tracking",
+  "value",
+ ]
+ 
 +[[package]]
 +name = "funrun_server"
 +version = "0.1.0"
@@ -65,19 +65,22 @@ index cc007b79d..3ac1c399c 100644
 + "search",
 + "serde",
 + "serde_json",
-  "storage",
-  "tokio",
-  "tokio-stream",
++ "storage",
++ "strum 0.28.0",
++ "tokio",
++ "tokio-stream",
 + "tonic",
 + "tracing",
-  "udf",
-  "usage_tracking",
-  "value",
++ "udf",
++ "usage_tracking",
++ "value",
 + "vector",
- ]
- 
++]
++
  [[package]]
-@@ -6770,6 +6820,7 @@ dependencies = [
+ name = "funty"
+ version = "2.0.0"
+@@ -6762,6 +6813,7 @@ dependencies = [
   "http_client",
   "hyper-util",
   "indexing",
@@ -85,7 +88,7 @@ index cc007b79d..3ac1c399c 100644
   "jsonschema",
   "keybroker",
   "maplit",
-@@ -6778,7 +6829,10 @@ dependencies = [
+@@ -6770,7 +6822,10 @@ dependencies = [
   "moka",
   "node_executor",
   "parking_lot",
@@ -96,7 +99,7 @@ index cc007b79d..3ac1c399c 100644
   "reqwest 0.13.4",
   "roles",
   "runtime",
-@@ -6788,6 +6842,7 @@ dependencies = [
+@@ -6780,6 +6835,7 @@ dependencies = [
   "serde_json",
   "serde_with",
   "shape_inference",
@@ -135,12 +138,12 @@ index dcd71ff34..397c093a1 100644
  clusters = { workspace = true, features = ["testing"] }
  common = { workspace = true, features = ["testing"] }
 diff --git a/rust-toolchain b/rust-toolchain
-index 1ba2c04ca..99483eb66 100644
+index 1ba2c04ca..9f3941942 100644
 --- a/rust-toolchain
 +++ b/rust-toolchain
 @@ -1,3 +1,4 @@
  [toolchain]
 -channel = "nightly-2026-06-28"
-+channel = "nightly-2026-11-14"
++channel = "nightly-2026-11-29"
  targets = ["wasm32-wasip1"]
 +components = ["rustfmt"]

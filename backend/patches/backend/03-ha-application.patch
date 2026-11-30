@@ -69,10 +69,10 @@ index 000000000..e78766da9
 +    }
 +}
 diff --git a/crates/application/src/lib.rs b/crates/application/src/lib.rs
-index f9f3585c6..b68e74837 100644
+index 5e9e068ca..ac7a193d5 100644
 --- a/crates/application/src/lib.rs
 +++ b/crates/application/src/lib.rs
-@@ -324,7 +324,6 @@ use model::{
+@@ -327,7 +327,6 @@ use model::{
          types::UdfConfig,
          UdfConfigModel,
      },
@@ -80,7 +80,7 @@ index f9f3585c6..b68e74837 100644
  };
  use node_executor::NodeActions;
  use parking_lot::{
-@@ -389,7 +388,6 @@ use usage_gauges_tracking_worker::UsageGaugesTrackingWorker;
+@@ -392,7 +391,6 @@ use usage_gauges_tracking_worker::UsageGaugesTrackingWorker;
  use usage_limits::{
      UsageLimitNotifier,
      UsageLimitRecorder,
@@ -88,7 +88,7 @@ index f9f3585c6..b68e74837 100644
      UsageMeter,
  };
  use usage_tracking::{
-@@ -841,26 +839,7 @@ impl<RT: Runtime> Application<RT> {
+@@ -865,26 +863,7 @@ impl<RT: Runtime> Application<RT> {
          )
          .await?;
  

@@ -1,9 +1,9 @@
 diff --git a/crates/funrun_server/Cargo.toml b/crates/funrun_server/Cargo.toml
 new file mode 100644
-index 000000000..b8ca2d733
+index 000000000..8a332f755
 --- /dev/null
 +++ b/crates/funrun_server/Cargo.toml
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,54 @@
 +[package]
 +name = "funrun_server"
 +version = "0.1.0"
@@ -45,6 +45,7 @@ index 000000000..b8ca2d733
 +serde = { workspace = true }
 +serde_json = { workspace = true }
 +storage = { workspace = true }
++strum = { workspace = true }
 +sync_types = { workspace = true }
 +tokio = { workspace = true }
 +tokio-stream = { workspace = true }
@@ -720,13 +721,12 @@ index 000000000..d8eb4e033
 +}
 diff --git a/crates/funrun_server/src/config.rs b/crates/funrun_server/src/config.rs
 new file mode 100644
-index 000000000..9bbeda884
+index 000000000..831de8d2d
 --- /dev/null
 +++ b/crates/funrun_server/src/config.rs
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,85 @@
 +use std::{
 +    net::SocketAddr,
-+    str::FromStr,
 +    time::Duration,
 +};
 +
@@ -740,32 +740,15 @@ index 000000000..9bbeda884
 +    pub db_spec: String,
 +}
 +
-+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, strum::Display, strum::EnumString,
++)]
 +#[serde(rename_all = "lowercase")]
++#[strum(serialize_all = "lowercase")]
 +pub enum FunrunMode {
++    #[default]
 +    Follower,
 +    Stateless,
-+}
-+
-+impl FunrunMode {
-+    pub fn as_str(self) -> &'static str {
-+        match self {
-+            Self::Follower => "follower",
-+            Self::Stateless => "stateless",
-+        }
-+    }
-+}
-+
-+impl FromStr for FunrunMode {
-+    type Err = anyhow::Error;
-+
-+    fn from_str(s: &str) -> anyhow::Result<Self> {
-+        match s {
-+            "" | "follower" => Ok(Self::Follower),
-+            "stateless" => Ok(Self::Stateless),
-+            other => anyhow::bail!("FUNRUN_MODE must be follower or stateless, got {other:?}"),
-+        }
-+    }
 +}
 +
 +pub struct FunrunConfig {
@@ -789,7 +772,12 @@ index 000000000..9bbeda884
 +            .context("Invalid FUNRUN_HEALTH_LISTEN")?;
 +        let drain_delay = duration_secs_from_env("CONVEX_FUNRUN_DRAIN_DELAY_SECS", 8)?;
 +        let require_ssl = std::env::var_os("DO_NOT_REQUIRE_SSL").is_none();
-+        let mode = std::env::var("FUNRUN_MODE").unwrap_or_default().parse()?;
++        let mode = match std::env::var("FUNRUN_MODE") {
++            Ok(mode) if !mode.is_empty() => mode.parse().with_context(|| {
++                format!("FUNRUN_MODE must be follower or stateless, got {mode:?}")
++            })?,
++            _ => FunrunMode::default(),
++        };
 +        let instance_name =
 +            std::env::var("FUNRUN_INSTANCE_NAME").context("FUNRUN_INSTANCE_NAME must be set")?;
 +        let instance_secret = std::env::var("FUNRUN_INSTANCE_SECRET")
@@ -950,7 +938,7 @@ index 000000000..7875397d2
 +}
 diff --git a/crates/funrun_server/src/main.rs b/crates/funrun_server/src/main.rs
 new file mode 100644
-index 000000000..c8e673fd4
+index 000000000..24036b81e
 --- /dev/null
 +++ b/crates/funrun_server/src/main.rs
 @@ -0,0 +1,286 @@
@@ -1011,7 +999,7 @@ index 000000000..c8e673fd4
 +        "[convex-funrun] starting for instance {} on {} in {} mode",
 +        config.instance.instance_name,
 +        config.listen,
-+        config.mode.as_str(),
++        config.mode,
 +    );
 +    let registry = Arc::new(InstanceRegistry::new(runtime.clone(), &config)?);
 +    spawn_pod_deletion_cost_updater(&runtime, registry.clone());
@@ -1968,10 +1956,10 @@ index 000000000..2f21c20e5
 +}
 diff --git a/crates/funrun_server/src/snapshot.rs b/crates/funrun_server/src/snapshot.rs
 new file mode 100644
-index 000000000..4074f92a8
+index 000000000..4f45651fa
 --- /dev/null
 +++ b/crates/funrun_server/src/snapshot.rs
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,565 @@
 +use std::{
 +    sync::{
 +        Arc,
@@ -2224,7 +2212,9 @@ index 000000000..4074f92a8
 +        let key_broker = keybroker::KeyBroker::new(&config.instance_name, config.instance_secret)?
 +            .function_runner_keybroker();
 +        let (source, retention_validator, storage_type) = match mode {
-+            FunrunMode::Follower => Self::load_follower(&rt, &reader).await?,
++            FunrunMode::Follower => {
++                Self::load_follower(&rt, &reader, config.instance_name.clone()).await?
++            },
 +            FunrunMode::Stateless => Self::load_stateless(&rt, &reader).await?,
 +        };
 +        let files_storage =
@@ -2243,7 +2233,7 @@ index 000000000..4074f92a8
 +            "[convex-funrun] loaded instance {} ({:?} storage, {} mode)",
 +            config.instance_name,
 +            storage_type,
-+            mode.as_str(),
++            mode,
 +        );
 +        Ok(Self {
 +            rt,
@@ -2259,6 +2249,7 @@ index 000000000..4074f92a8
 +    async fn load_follower(
 +        rt: &RT,
 +        reader: &Arc<dyn PersistenceReader>,
++        instance_name: String,
 +    ) -> anyhow::Result<(SnapshotSource<RT>, Arc<dyn RetentionValidator>, StorageType)> {
 +        let searcher: Arc<dyn search::Searcher> = Arc::new(InProcessSearcher::new(rt.clone())?);
 +        let database = Database::load_follower(
@@ -2267,6 +2258,7 @@ index 000000000..4074f92a8
 +            searcher,
 +            virtual_system_mapping().clone(),
 +            FollowerOptions::FUNRUN,
++            instance_name,
 +        )
 +        .await?;
 +        let retention_validator = database.retention_validator();

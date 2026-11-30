@@ -24,10 +24,10 @@ index 4512444b7..defcb2bdc 100644
      /// Credential injected by the authenticated CLI for calls from this local
 diff --git a/crates/local_backend/src/cors.rs b/crates/local_backend/src/cors.rs
 new file mode 100644
-index 000000000..2c11800e0
+index 000000000..ace297ff1
 --- /dev/null
 +++ b/crates/local_backend/src/cors.rs
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,63 @@
 +use std::sync::LazyLock;
 +
 +use tower_http::cors::{
@@ -52,6 +52,8 @@ index 000000000..2c11800e0
 +        .filter_map(|s| match url::Url::parse(s) {
 +            Ok(url)
 +                if matches!(url.scheme(), "http" | "https")
++                    && url.username().is_empty()
++                    && url.password().is_none()
 +                    && url.path() == "/"
 +                    && url.query().is_none()
 +                    && url.fragment().is_none() =>
@@ -61,14 +63,15 @@ index 000000000..2c11800e0
 +                    .parse::<http::HeaderValue>()
 +                    .ok()
 +            },
-+            Ok(_) => {
-+                tracing::warn!("[concave] skipping invalid CONVEX_ALLOWED_ORIGINS entry {s:?}");
++            Ok(url) => {
++                tracing::warn!(
++                    "[concave] skipping invalid CONVEX_ALLOWED_ORIGINS entry for {}",
++                    url.origin().ascii_serialization()
++                );
 +                None
 +            },
 +            Err(e) => {
-+                tracing::warn!(
-+                    "[concave] skipping invalid CONVEX_ALLOWED_ORIGINS entry {s:?}: {e}"
-+                );
++                tracing::warn!("[concave] skipping unparsable CONVEX_ALLOWED_ORIGINS entry: {e}");
 +                None
 +            },
 +        })
@@ -90,10 +93,10 @@ index 000000000..2c11800e0
 +}
 diff --git a/crates/local_backend/src/leadership.rs b/crates/local_backend/src/leadership.rs
 new file mode 100644
-index 000000000..80ff28575
+index 000000000..252ddc2a1
 --- /dev/null
 +++ b/crates/local_backend/src/leadership.rs
-@@ -0,0 +1,1130 @@
+@@ -0,0 +1,1172 @@
 +use std::{
 +    convert::Infallible,
 +    future::Future,
@@ -113,6 +116,8 @@ index 000000000..80ff28575
 +};
 +
 +use anyhow::Context as _;
++use application::log_visibility::LogVisibility;
++use async_trait::async_trait;
 +use axum::{
 +    body::Body,
 +    extract::{
@@ -146,12 +151,16 @@ index 000000000..80ff28575
 +    runtime::Runtime,
 +    shutdown::ShutdownSignal,
 +    types::{
++        AllowedVisibility,
 +        DeploymentId,
 +        EnvVarValue,
 +    },
 +    version::SERVER_VERSION_STR,
 +};
-+use database::Database;
++use database::{
++    Database,
++    Transaction,
++};
 +use db_connection::{
 +    connect_persistence,
 +    connect_persistence_reader,
@@ -165,6 +174,7 @@ index 000000000..80ff28575
 +};
 +use futures::FutureExt;
 +use http::StatusCode;
++use keybroker::Identity;
 +use model::database_globals::{
 +    types::{
 +        StorageTagInitializer,
@@ -260,7 +270,7 @@ index 000000000..80ff28575
 +struct RoleSnapshot {
 +    label: &'static str,
 +    is_leader: bool,
-+    lease_ts: Option<u64>,
++    lease_ts: Option<i64>,
 +}
 +
 +impl RoleState {
@@ -309,7 +319,7 @@ index 000000000..80ff28575
 +        *self.role.lock() = Role::Follower;
 +    }
 +
-+    fn check_demotion(&self, expected_lease_ts: Option<u64>) -> DemotionCheck {
++    fn check_demotion(&self, expected_lease_ts: Option<i64>) -> DemotionCheck {
 +        let persistence = match &*self.role.lock() {
 +            Role::Leader(persistence) => persistence.clone(),
 +            Role::Promoting => return DemotionCheck::Promoting,
@@ -469,6 +479,7 @@ index 000000000..80ff28575
 +                searcher.clone(),
 +                virtual_system_mapping().clone(),
 +                database::FollowerOptions::BACKEND,
++                config.name(),
 +            )
 +            .await?
 +        },
@@ -505,8 +516,8 @@ index 000000000..80ff28575
 +    }
 +
 +    fn start_lease_watch(self: &Arc<Self>, rw_persistence: Arc<dyn Persistence>) {
-+        if rw_persistence.lease_ts().is_none() {
-+            tracing::info!("[concave] no lease; skipping lease-watch (commit-time fencing)");
++        if !matches!(self.config.db, DbDriverTag::Postgres(_)) {
++            tracing::info!("[concave] lease-watch needs Postgres; skipping");
 +            return;
 +        }
 +        self.role.record_lease_probe();
@@ -524,11 +535,7 @@ index 000000000..80ff28575
 +    ) -> anyhow::Result<()> {
 +        let deleted_tablet_receiver = self
 +            .database
-+            .become_leader(
-+                rw_persistence.clone(),
-+                self.role.preempt_signal.clone(),
-+                self.config.name(),
-+            )
++            .become_leader(rw_persistence.clone(), self.role.preempt_signal.clone())
 +            .await?;
 +        self.build_leader(rw_persistence, deleted_tablet_receiver)
 +            .await
@@ -659,6 +666,36 @@ index 000000000..80ff28575
 +    )?))
 +}
 +
++pub struct RedactClientLogs(pub bool);
++
++#[async_trait]
++impl<RT: Runtime> LogVisibility<RT> for RedactClientLogs {
++    async fn should_redact_logs_and_error(
++        &self,
++        _tx: &mut Transaction<RT>,
++        _identity: Identity,
++        allowed_visibility: AllowedVisibility,
++    ) -> anyhow::Result<bool> {
++        Ok(self.0 && allowed_visibility == AllowedVisibility::PublicOnly)
++    }
++}
++
++pub async fn buffer_request_body(request: Request<Body>, next: Next) -> Response {
++    let (parts, body) = request.into_parts();
++    let error = match axum::body::to_bytes(body, usize::MAX).await {
++        Ok(body) => return next.run(Request::from_parts(parts, Body::from(body))).await,
++        Err(error) => error,
++    };
++    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
++    while let Some(cause) = source {
++        if cause.is::<http_body_util::LengthLimitError>() {
++            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
++        }
++        source = cause.source();
++    }
++    StatusCode::BAD_REQUEST.into_response()
++}
++
 +fn deployment_id(config: &LocalConfig) -> Option<DeploymentId> {
 +    Some(DeploymentId::stable_from_name(&config.name()))
 +}
@@ -699,6 +736,7 @@ index 000000000..80ff28575
 +        &config.name(),
 +        None,
 +        runtime,
++        true,
 +    )? {
 +        PersistenceSeed::Postgres {
 +            config: pg_config,
@@ -902,7 +940,7 @@ index 000000000..80ff28575
 +struct LeadershipResponse {
 +    role: &'static str,
 +    is_leader: bool,
-+    lease_ts: Option<u64>,
++    lease_ts: Option<i64>,
 +    lease_unverified_secs: Option<u64>,
 +    latest_ts: u64,
 +    tailer_healthy: Option<bool>,
@@ -960,7 +998,14 @@ index 000000000..80ff28575
 +    }
 +    let runtime = node.runtime.clone();
 +    runtime.spawn_background("in_process_promotion", async move {
-+        let promotion = perform_promotion(node.clone()).fuse();
++        let promotion = node
++            .runtime
++            .spawn(
++                "in_process_promotion_steps",
++                perform_promotion(node.clone()),
++            )
++            .join()
++            .fuse();
 +        let deadline = node.runtime.wait(PROMOTION_TIMEOUT).fuse();
 +        futures::pin_mut!(promotion, deadline);
 +        futures::select_biased! {
@@ -1006,7 +1051,7 @@ index 000000000..80ff28575
 +
 +#[derive(Deserialize)]
 +struct DemoteParams {
-+    lease_ts: Option<u64>,
++    lease_ts: Option<i64>,
 +}
 +
 +async fn demote(State(node): State<Arc<HaNode>>, Query(params): Query<DemoteParams>) -> Response {
@@ -1225,7 +1270,7 @@ index 000000000..80ff28575
 +    }
 +}
 diff --git a/crates/local_backend/src/router.rs b/crates/local_backend/src/router.rs
-index 608ff8589..f20704671 100644
+index 608ff8589..18c45c67f 100644
 --- a/crates/local_backend/src/router.rs
 +++ b/crates/local_backend/src/router.rs
 @@ -18,12 +18,9 @@ use axum::{
@@ -1298,7 +1343,7 @@ index 608ff8589..f20704671 100644
          .route("/audit_log", post(audit_log))
          // All routes above this line get the increased limit
          .layer(DefaultBodyLimit::max(*MAX_BACKEND_RPC_REQUEST_SIZE))
-@@ -492,10 +499,13 @@ where
+@@ -492,10 +499,16 @@ where
          .route("/cancel_import", post(cancel_import))
  }
  
@@ -1308,11 +1353,14 @@ index 608ff8589..f20704671 100644
      Router::new()
          .route("/{*rest}", http_action_handler())
          .route("/", http_action_handler())
++        .layer(axum::middleware::from_fn(
++            crate::leadership::buffer_request_body,
++        ))
 +        .layer(RequestBodyLimitLayer::new(HTTP_ACTION_REQUEST_BODY_LIMIT))
  }
  
  pub fn app_metrics_routes<S>() -> Router<S>
-@@ -618,6 +628,10 @@ where
+@@ -618,6 +631,10 @@ where
  }
  
  pub fn cors() -> CorsLayer {

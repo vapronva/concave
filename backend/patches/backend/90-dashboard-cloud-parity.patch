@@ -1164,10 +1164,10 @@ index 000000000..0c7b9dd40
 +};
 diff --git a/npm-packages/dashboard-common/src/features/health/components/ProblemForInsight.tsx b/npm-packages/dashboard-common/src/features/health/components/ProblemForInsight.tsx
 new file mode 100644
-index 000000000..87ed3881a
+index 000000000..e1a90e05a
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/ProblemForInsight.tsx
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,222 @@
 +import {
 +  InfoCircledIcon,
 +  QuestionMarkCircledIcon,
@@ -1253,6 +1253,7 @@ index 000000000..87ed3881a
 +            tipSide="right"
 +            variant="unstyled"
 +            target="_blank"
++            aria-label="Learn more about write conflicts"
 +          >
 +            <QuestionMarkCircledIcon />
 +          </Button>
@@ -1342,6 +1343,7 @@ index 000000000..87ed3881a
 +            tipSide="right"
 +            variant="unstyled"
 +            target="_blank"
++            aria-label={`Learn more about the ${kind} read limit`}
 +          >
 +            <QuestionMarkCircledIcon />
 +          </Button>
@@ -1811,17 +1813,17 @@ index 000000000..203e71105
 +}
 diff --git a/npm-packages/dashboard-common/src/features/settings/components/backups/SnapshotExport.tsx b/npm-packages/dashboard-common/src/features/settings/components/backups/SnapshotExport.tsx
 new file mode 100644
-index 000000000..f25ef6c08
+index 000000000..0142470c9
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/settings/components/backups/SnapshotExport.tsx
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,125 @@
 +import { DownloadIcon } from "@radix-ui/react-icons";
 +import { Button } from "@ui/Button";
 +import { Spinner } from "@ui/Spinner";
 +import { Callout } from "@ui/Callout";
 +import { Sheet } from "@ui/Sheet";
 +import { useGetZipExport, useRequestZipExport } from "@common/lib/snapshotApi";
-+import { Fragment, useContext } from "react";
++import { useContext } from "react";
 +import { useQuery } from "convex/react";
 +import udfs from "@common/udfs";
 +import { DeploymentInfoContext } from "@common/lib/deploymentContext";
@@ -1833,15 +1835,11 @@ index 000000000..f25ef6c08
 +  existingExport: CompletedExport;
 +}) {
 +  const getZipExport = useGetZipExport();
-+  const format = existingExport.format?.format;
-+  if (format !== "zip") {
-+    throw new Error(`unexpected export with format ${format}`);
-+  }
 +  const { useCurrentDeployment } = useContext(DeploymentInfoContext);
 +  const deployment = useCurrentDeployment();
 +  const filename = `snapshot_${
 +    deployment!.name
-+  }_${existingExport.start_ts.toString()}.${format}`;
++  }_${existingExport.start_ts.toString()}.zip`;
 +  return (
 +    <div>
 +      <h4 className="mb-2">Latest Snapshot</h4>
@@ -1864,23 +1862,21 @@ index 000000000..f25ef6c08
 +        <div className="flex flex-col">
 +          <div className="flex w-full">
 +            <div className="flex w-full gap-x-4 overflow-hidden rounded-b-md md:grid-cols-[minmax(auto,calc(100%-10rem))_10rem]">
-+              <Fragment key={existingExport.zip_object_key}>
-+                <div className="flex items-center truncate px-4 text-sm whitespace-nowrap">
-+                  <div className="truncate">{filename}</div>
-+                </div>
-+                <div className="ml-auto flex items-center p-2 text-right text-sm font-medium">
-+                  <Button
-+                    size="sm"
-+                    variant="primary"
-+                    inline
-+                    aria-label="download"
-+                    onClick={() => void getZipExport(existingExport._id)}
-+                  >
-+                    <DownloadIcon aria-label="Download" />
-+                    <span className="hidden md:flex">Download</span>
-+                  </Button>
-+                </div>
-+              </Fragment>
++              <div className="flex items-center truncate px-4 text-sm whitespace-nowrap">
++                <div className="truncate">{filename}</div>
++              </div>
++              <div className="ml-auto flex items-center p-2 text-right text-sm font-medium">
++                <Button
++                  size="sm"
++                  variant="primary"
++                  inline
++                  aria-label="Download"
++                  onClick={() => void getZipExport(existingExport._id)}
++                >
++                  <DownloadIcon />
++                  <span className="hidden md:flex">Download</span>
++                </Button>
++              </div>
 +            </div>
 +          </div>
 +        </div>

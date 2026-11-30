@@ -107,10 +107,10 @@ index 5bc866196..3c9a6076e 100644
  usage_tracking = { workspace = true }
  value = { workspace = true }
 diff --git a/crates/function_runner/src/lib.rs b/crates/function_runner/src/lib.rs
-index 73e4f706d..d1dab2b20 100644
+index 1039e72da..3340a8431 100644
 --- a/crates/function_runner/src/lib.rs
 +++ b/crates/function_runner/src/lib.rs
-@@ -79,6 +79,7 @@ mod in_memory_indexes;
+@@ -82,6 +82,7 @@ mod in_memory_indexes;
  pub mod in_process_function_runner;
  mod metrics;
  mod module_cache;
@@ -120,10 +120,10 @@ index 73e4f706d..d1dab2b20 100644
  #[async_trait]
 diff --git a/crates/function_runner/src/remote.rs b/crates/function_runner/src/remote.rs
 new file mode 100644
-index 000000000..7fc407f38
+index 000000000..b270ea552
 --- /dev/null
 +++ b/crates/function_runner/src/remote.rs
-@@ -0,0 +1,1081 @@
+@@ -0,0 +1,1082 @@
 +use std::{
 +    collections::{
 +        BTreeMap,
@@ -152,7 +152,10 @@ index 000000000..7fc407f38
 +        ResolvedComponentFunctionPath,
 +    },
 +    errors::JsError,
-+    execution_context::ExecutionContext,
++    execution_context::{
++        ExecutionContext,
++        ExecutionId,
++    },
 +    grpc::is_connect_error,
 +    identity::InertIdentity,
 +    log_lines::LogLine,
@@ -310,9 +313,7 @@ index 000000000..7fc407f38
 +}
 +
 +pub fn preflight(funrun_addr: &str) -> anyhow::Result<()> {
-+    parse_funrun_target(funrun_addr)?;
-+    isolate::client::initialize_v8();
-+    Ok(())
++    parse_funrun_target(funrun_addr).map(drop)
 +}
 +
 +fn funrun_endpoint(uri: &str) -> anyhow::Result<Endpoint> {
@@ -1056,7 +1057,7 @@ index 000000000..7fc407f38
 +        identity: Identity,
 +        ts: RepeatableTimestamp,
 +        existing_writes: FunctionWrites,
-+        path_and_args: Vec<ValidatedPathAndArgs>,
++        inits: Vec<(ValidatedPathAndArgs, ExecutionId)>,
 +        default_system_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
 +        in_memory_index_last_modified: BTreeMap<IndexId, Timestamp>,
 +        context: ExecutionContext,
@@ -1070,7 +1071,7 @@ index 000000000..7fc407f38
 +                identity,
 +                ts,
 +                existing_writes,
-+                path_and_args,
++                inits,
 +                default_system_env_vars,
 +                in_memory_index_last_modified,
 +                context,
@@ -2066,10 +2067,10 @@ index 000000000..f39f28a6f
 +    }
 +}
 diff --git a/crates/function_runner/src/server.rs b/crates/function_runner/src/server.rs
-index d26b53947..6852b5753 100644
+index 036e436b9..f9de3dd4a 100644
 --- a/crates/function_runner/src/server.rs
 +++ b/crates/function_runner/src/server.rs
-@@ -204,6 +204,7 @@ impl<RT: Runtime> StorageForDeployment<RT> for DeploymentStorage {
+@@ -207,6 +207,7 @@ impl<RT: Runtime> StorageForDeployment<RT> for DeploymentStorage {
      }
  }
  
@@ -2218,10 +2219,10 @@ index 000000000..0df2c129a
 +    }
 +}
 diff --git a/crates/keybroker/src/broker.rs b/crates/keybroker/src/broker.rs
-index e80578c71..8708723a0 100644
+index 81b2fd339..b4e1cf61e 100644
 --- a/crates/keybroker/src/broker.rs
 +++ b/crates/keybroker/src/broker.rs
-@@ -1216,7 +1216,14 @@ impl KeyBroker {
+@@ -1228,7 +1228,14 @@ impl KeyBroker {
      }
  
      pub fn issue_action_token(&self, component_id: ComponentId) -> ActionCallbackToken {
@@ -2400,7 +2401,7 @@ index 000000000..96936ce89
 +    }
 +}
 diff --git a/crates/keybroker/src/lib.rs b/crates/keybroker/src/lib.rs
-index 6ce000057..91b7ecbc5 100644
+index a1a525ff6..5a56f020a 100644
 --- a/crates/keybroker/src/lib.rs
 +++ b/crates/keybroker/src/lib.rs
 @@ -3,6 +3,7 @@

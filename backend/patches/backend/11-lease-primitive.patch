@@ -1,15 +1,11 @@
 diff --git a/crates/common/src/persistence/mod.rs b/crates/common/src/persistence/mod.rs
-index 0527f7553..dcd7eedf8 100644
+index 14c3fc7c2..989398fb3 100644
 --- a/crates/common/src/persistence/mod.rs
 +++ b/crates/common/src/persistence/mod.rs
-@@ -440,6 +440,14 @@ pub trait Persistence: Sync + Send + 'static {
+@@ -447,6 +447,10 @@ pub trait Persistence: Sync + Send + 'static {
      async fn finish_loading(&self) -> anyhow::Result<()> {
          Ok(())
      }
-+
-+    fn lease_ts(&self) -> Option<u64> {
-+        None
-+    }
 +
 +    async fn lease_held(&self) -> anyhow::Result<bool> {
 +        Ok(true)
@@ -32,10 +28,10 @@ index 187d304ee..9972905d9 100644
      }
 diff --git a/crates/postgres/src/ha.rs b/crates/postgres/src/ha.rs
 new file mode 100644
-index 000000000..04b74ae17
+index 000000000..9f4867db2
 --- /dev/null
 +++ b/crates/postgres/src/ha.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,120 @@
 +use common::errors::database_operational_error;
 +
 +use super::*;
@@ -69,10 +65,6 @@ index 000000000..04b74ae17
 +}
 +
 +impl Lease {
-+    pub(super) fn lease_ts(&self) -> i64 {
-+        self.lease_ts
-+    }
-+
 +    pub(super) async fn fatal_on_err<T>(
 +        &self,
 +        probe: impl std::future::Future<Output = anyhow::Result<T>>,
@@ -161,7 +153,7 @@ index 000000000..04b74ae17
 +    }
 +}
 diff --git a/crates/postgres/src/lib.rs b/crates/postgres/src/lib.rs
-index 96af1f23e..ec26143c7 100644
+index 16f8cb50e..762a9b344 100644
 --- a/crates/postgres/src/lib.rs
 +++ b/crates/postgres/src/lib.rs
 @@ -2,6 +2,7 @@
@@ -194,14 +186,10 @@ index 96af1f23e..ec26143c7 100644
          Ok(Self {
              newly_created: newly_created.into(),
              lease,
-@@ -511,6 +515,14 @@ impl Persistence for PostgresPersistence {
+@@ -515,6 +519,10 @@ impl Persistence for PostgresPersistence {
          })
      }
  
-+    fn lease_ts(&self) -> Option<u64> {
-+        Some(self.lease.lease_ts() as u64)
-+    }
-+
 +    async fn lease_held(&self) -> anyhow::Result<bool> {
 +        self.lease.lease_held().await
 +    }
@@ -209,7 +197,7 @@ index 96af1f23e..ec26143c7 100644
      #[fastrace::trace]
      async fn write<'a>(
          &self,
-@@ -1770,23 +1782,10 @@ impl Lease {
+@@ -1774,23 +1782,10 @@ impl Lease {
              .as_nanos() as i64;
  
          tracing::info!("attempting to acquire lease");
