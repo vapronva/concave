@@ -12,12 +12,12 @@ COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
 
 RUN echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 && \
       pkg-base-setup && \
-      apt-get install --assume-yes --no-install-recommends build-essential curl git python3 perl && \
+      apt-get install --assume-yes --no-install-recommends curl git python3 && \
       rm --recursive --force /var/lib/apt/lists/*
 
-ARG UV_VERSION=0.13.10
+ARG UV_VERSION=0.13.13
 
-ARG UV_SHA256=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+ARG UV_SHA256=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
 
 RUN <<EOF
 set -o errexit -o nounset -o xtrace
