@@ -214,10 +214,18 @@ func (i *Insights) groupsBetween(deployment string, fromMs, toMs int64) (map[gro
 	}
 	out := make(map[groupKey][]Row, len(dep.groups))
 	for key, rows := range dep.groups {
+		var window []Row
 		for _, r := range rows {
-			if ms := r.TS.UnixMilli(); ms >= fromMs && ms < toMs {
-				out[key] = append(out[key], r)
+			if ms := r.TS.UnixMilli(); ms < fromMs || ms >= toMs {
+				continue
 			}
+			if window == nil {
+				window = make([]Row, 0, len(rows))
+			}
+			window = append(window, r)
+		}
+		if window != nil {
+			out[key] = window
 		}
 	}
 	return out, dep.limits

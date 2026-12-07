@@ -674,11 +674,7 @@ func serveProbe(w http.ResponseWriter, r *http.Request, trackers []*tracker) {
 func main() {
 	cfgPath := flag.String("config", "/etc/usher/config.json", "config file path")
 	addr := flag.String("addr", ":8080", "listen address")
-	bigbrainURL := flag.String(
-		"bigbrain",
-		os.Getenv("USHER_BIGBRAIN_URL"),
-		"bigbrain base URL (e.g. http://bigbrain.convex-system.svc.cluster.local:8081)",
-	)
+	bigbrainURL := os.Getenv("USHER_BIGBRAIN_URL")
 	mono := flag.Bool(
 		"mono",
 		false,
@@ -698,7 +694,7 @@ func main() {
 	if _, err = dec.Token(); !errors.Is(err, io.EOF) {
 		log.Fatalf("parse config: trailing data after the configuration object")
 	}
-	if err = validateConfig(cfg, *bigbrainURL, *mono); err != nil {
+	if err = validateConfig(cfg, bigbrainURL, *mono); err != nil {
 		log.Fatalf("invalid config: %v", err)
 	}
 	maxBody, err := parseMaxBodyBytes(os.Getenv("USHER_MAX_BODY_BYTES"))
@@ -713,7 +709,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("usher: listen %s: %v", *addr, err)
 	}
-	os.Exit(run(cfg, *addr, *bigbrainURL, maxBody, *mono, rawLn))
+	os.Exit(run(cfg, *addr, bigbrainURL, maxBody, *mono, rawLn))
 }
 
 func run(cfg config, addr, bigbrainURL string, maxBody int64, mono bool, ln net.Listener) int {

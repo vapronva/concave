@@ -95,7 +95,8 @@ func TestRingEvictionAgesOutAnOlderStorm(t *testing.T) {
 		for k := range n {
 			_, _ = i.Ingest("q", testLimits(), events(t, fmt.Sprintf(
 				`[{"FunctionCall":{"is_occ":true,"udf_id":%q,"id":"%s-%d","timestamp":%d,"status":"failure"}}]`,
-				fn, fn, k, startMs+k)))
+				fn, fn, k, startMs+k,
+			)))
 		}
 	}
 	storm("old", 1_796_000_000_000, 10)

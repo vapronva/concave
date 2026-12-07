@@ -145,6 +145,7 @@ func TestServeHTTP_RequestGates(t *testing.T) {
 		}
 	}
 }
+
 func TestServeHTTP_MisdirectedResponseIsCleanAndNudgesResolve(t *testing.T) {
 	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -244,6 +245,7 @@ func TestServeHTTP_UnavailableLeaderReturns503WithRetryAfter(t *testing.T) {
 		t.Fatal("dead-leader transport error did not nudge resolution")
 	}
 }
+
 func TestServeHTTP_ForwardsPublicRequestMetadata(t *testing.T) {
 	t.Parallel()
 	var gotProto, gotHost, gotXFF, gotQuery string
@@ -874,6 +876,7 @@ func TestConsumeStream_FailureFlipsGateDownAndNudges(t *testing.T) {
 		}
 	}
 }
+
 func TestNewMux_MonoRoutesUnknownHostToTheDeployment(t *testing.T) {
 	t.Parallel()
 	var hits hitLog
@@ -939,6 +942,7 @@ func TestNewMux_MonoRoutesUnknownHostToTheDeployment(t *testing.T) {
 		t.Fatalf("mono: upstream paths=%v, want blocked and probe paths kept at the edge, site on /http", got)
 	}
 }
+
 func pacedEdge(t *testing.T, upstream http.Handler) (*tracker, string) {
 	t.Helper()
 	up := httptest.NewServer(upstream)
