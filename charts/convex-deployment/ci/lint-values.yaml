@@ -33,6 +33,9 @@ ha:
         value: backend
         effect: NoSchedule
   follower:
+    extraEnv:
+      - name: RUST_BACKTRACE
+        value: "0"
     topologySpreadConstraints:
       - maxSkew: 1
         topologyKey: topology.kubernetes.io/zone
