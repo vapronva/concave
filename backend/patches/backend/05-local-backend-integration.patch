@@ -158,7 +158,7 @@ index 322609819..6d05a5192 100644
          zombify_rx,
      };
 diff --git a/crates/local_backend/src/main.rs b/crates/local_backend/src/main.rs
-index 5236cfec9..f5b5e6c35 100644
+index 5236cfec9..19ecf2312 100644
 --- a/crates/local_backend/src/main.rs
 +++ b/crates/local_backend/src/main.rs
 @@ -7,21 +7,12 @@ use cmd_util::env::{
@@ -273,7 +273,7 @@ index 5236cfec9..f5b5e6c35 100644
 +                std::process::exit(0);
 +            }
 +            _err = preempt_rx => {
-+                tracing::info!("Received a fatal error while draining. Shutting down immediately");
++                tracing::info!("[concave] preempted while draining; exiting");
 +                std::process::exit(0);
              }
              // Forcibly shutdown with second ctrl-c.
@@ -287,31 +287,15 @@ index 5236cfec9..f5b5e6c35 100644
          }
      }
 diff --git a/crates/local_backend/src/node_action_callbacks.rs b/crates/local_backend/src/node_action_callbacks.rs
-index 1b0b4d2a6..aabba0be2 100644
+index 1b0b4d2a6..b747adad7 100644
 --- a/crates/local_backend/src/node_action_callbacks.rs
 +++ b/crates/local_backend/src/node_action_callbacks.rs
-@@ -27,6 +27,7 @@ use common::{
-         EncodedSpan,
-     },
-     http::{
-+        concave::*,
-         extract::{
-             FromMtState,
-             Json,
-@@ -34,6 +35,7 @@ use common::{
-         },
-         ExtractClientVersion,
-         HttpResponseError,
-+        CONVEX_REQUEST_ID_HEADER,
-     },
-     knobs::V8_ACTION_USER_TIMEOUT,
-     runtime::UnixTimestamp,
-@@ -90,10 +92,14 @@ use crate::{
+@@ -90,10 +90,14 @@ use crate::{
      LocalAppState,
  };
  
 +mod funrun;
-+pub use funrun::*;
++pub(crate) use funrun::*;
 +
  #[derive(Deserialize, Debug)]
  #[serde(rename_all = "camelCase")]
@@ -321,7 +305,7 @@ index 1b0b4d2a6..aabba0be2 100644
      pub reference: Option<String>,
      pub function_handle: Option<String>,
      pub args: UdfArgsJson,
-@@ -185,9 +191,10 @@ pub async fn internal_query_post(
+@@ -185,9 +189,10 @@ pub async fn internal_query_post(
  ) -> Result<impl IntoResponse, HttpResponseError> {
      let path = st
          .application
@@ -333,7 +317,7 @@ index 1b0b4d2a6..aabba0be2 100644
              req.path,
              req.reference,
              req.function_handle,
-@@ -244,9 +251,10 @@ pub async fn internal_mutation_post(
+@@ -244,9 +249,10 @@ pub async fn internal_mutation_post(
          .transpose()?;
      let path = st
          .application
@@ -345,7 +329,7 @@ index 1b0b4d2a6..aabba0be2 100644
              req.path,
              req.reference,
              req.function_handle,
-@@ -303,9 +311,10 @@ pub async fn internal_action_post(
+@@ -303,9 +309,10 @@ pub async fn internal_action_post(
  ) -> Result<impl IntoResponse, HttpResponseError> {
      let path = st
          .application
@@ -357,7 +341,7 @@ index 1b0b4d2a6..aabba0be2 100644
              req.path,
              req.reference,
              req.function_handle,
-@@ -349,6 +358,7 @@ pub struct ScheduleJobRequest {
+@@ -349,6 +356,7 @@ pub struct ScheduleJobRequest {
      reference: Option<String>,
      function_handle: Option<String>,
      udf_path: Option<String>,
@@ -365,7 +349,7 @@ index 1b0b4d2a6..aabba0be2 100644
      udf_args: UdfArgsJson,
      scheduled_ts: f64,
  }
-@@ -374,9 +384,10 @@ pub async fn schedule_job(
+@@ -374,9 +382,10 @@ pub async fn schedule_job(
      // User might have entered an invalid path, so this is a developer error.
      let path = st
          .application
@@ -377,7 +361,7 @@ index 1b0b4d2a6..aabba0be2 100644
              req.udf_path,
              req.reference,
              req.function_handle,
-@@ -432,6 +443,7 @@ pub async fn cancel_developer_job(
+@@ -432,6 +441,7 @@ pub async fn cancel_developer_job(
  #[serde(rename_all = "camelCase")]
  pub struct CreateFunctionHandleRequest {
      udf_path: Option<String>,
@@ -385,7 +369,7 @@ index 1b0b4d2a6..aabba0be2 100644
      reference: Option<String>,
  }
  
-@@ -451,9 +463,10 @@ pub async fn create_function_handle(
+@@ -451,9 +461,10 @@ pub async fn create_function_handle(
  ) -> Result<impl IntoResponse, HttpResponseError> {
      let path = st
          .application
@@ -397,22 +381,6 @@ index 1b0b4d2a6..aabba0be2 100644
              req.udf_path,
              req.reference,
              None,
-@@ -636,14 +649,12 @@ pub async fn audit_log(
-     .into())
- }
- 
--pub static CONVEX_ACTIONS_CALLBACK_TOKEN: &str = "Convex-Action-Callback-Token";
--
- async fn check_actions_token(
-     st: &LocalAppState,
-     headers: &HeaderMap,
- ) -> anyhow::Result<(SystemTime, ComponentId)> {
-     let value = headers
--        .get(CONVEX_ACTIONS_CALLBACK_TOKEN)
-+        .get(CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER)
-         .context("Missing callback token - is the call from actions?")?;
- 
-     let token = value
 @@ -713,7 +724,10 @@ where
          // Validate the auth token based on when the action token was issued. This
          // prevents errors due to auth token expiring in the middle of long action.
@@ -425,48 +393,12 @@ index 1b0b4d2a6..aabba0be2 100644
          st.application
              .validate_component_id(identity.clone(), component_id)
              .await?;
-@@ -735,7 +749,7 @@ impl<S: Sync> FromRequestParts<S> for ExtractActionName {
-     ) -> Result<Self, Self::Rejection> {
-         let action_name = parts
-             .headers
--            .get("Convex-Action-Function-Name")
-+            .get(CONVEX_ACTION_FUNCTION_NAME_HEADER)
-             .map(|value| value.to_str())
-             .transpose()
-             .context("Convex-Action-Function-Name must be a string")?
-@@ -756,7 +770,7 @@ impl<T: Sync> FromRequestParts<T> for ExtractExecutionContext {
-     ) -> Result<Self, Self::Rejection> {
-         let request_id: RequestId = parts
-             .headers
--            .get("Convex-Request-Id")
-+            .get(CONVEX_REQUEST_ID_HEADER)
-             .map(|v| v.to_str())
-             .transpose()
-             .context("Request id must be a string")?
-@@ -766,7 +780,7 @@ impl<T: Sync> FromRequestParts<T> for ExtractExecutionContext {
-             .unwrap_or(RequestId::new());
-         let execution_id: ExecutionId = parts
-             .headers
--            .get("Convex-Execution-Id")
-+            .get(CONVEX_EXECUTION_ID_HEADER)
-             .map(|v| v.to_str())
-             .transpose()
-             .context("Execution id must be a string")?
-@@ -775,7 +789,7 @@ impl<T: Sync> FromRequestParts<T> for ExtractExecutionContext {
-             // For backwards compatibility
-             .unwrap_or(ExecutionId::new());
- 
--        let is_root: bool = match parts.headers.get("Convex-Root-Request") {
-+        let is_root: bool = match parts.headers.get(CONVEX_ROOT_REQUEST_HEADER) {
-             Some(v) => v.to_str().context("Convex-Root-Request must be a string")? == "true",
-             None => false,
-         };
 diff --git a/crates/local_backend/src/node_action_callbacks/funrun.rs b/crates/local_backend/src/node_action_callbacks/funrun.rs
 new file mode 100644
-index 000000000..683a13291
+index 000000000..4b10022d5
 --- /dev/null
 +++ b/crates/local_backend/src/node_action_callbacks/funrun.rs
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,283 @@
 +use application::Application;
 +use axum::{
 +    body::Bytes,
@@ -479,6 +411,8 @@ index 000000000..683a13291
 +        CanonicalizedComponentFunctionPath,
 +        ComponentPath,
 +    },
++    http::concave::*,
++    knobs::MAX_BACKEND_RPC_REQUEST_SIZE,
 +    runtime::Runtime,
 +};
 +use function_runner::remote::snapshot_rpc::{
@@ -554,12 +488,12 @@ index 000000000..683a13291
 +
 +#[derive(Serialize)]
 +#[serde(rename_all = "camelCase")]
-+pub struct StorageGetFileEntryResponse {
++struct StorageGetFileEntryResponse {
 +    component_path: String,
 +    entry_proto: Vec<u8>,
 +}
 +
-+pub async fn storage_get_file_entry(
++async fn storage_get_file_entry(
 +    MtState(st): MtState<LocalAppState>,
 +    ExtractActionIdentity {
 +        identity,
@@ -585,18 +519,18 @@ index 000000000..683a13291
 +
 +#[derive(Deserialize)]
 +#[serde(rename_all = "camelCase")]
-+pub struct StorageStoreFileEntryRequest {
++struct StorageStoreFileEntryRequest {
 +    entry_proto: Vec<u8>,
 +}
 +
 +#[derive(Serialize)]
 +#[serde(rename_all = "camelCase")]
-+pub struct StorageStoreFileEntryResponse {
++struct StorageStoreFileEntryResponse {
 +    component_path: String,
 +    document_id: String,
 +}
 +
-+pub async fn storage_store_file_entry(
++async fn storage_store_file_entry(
 +    MtState(st): MtState<LocalAppState>,
 +    ExtractActionIdentity {
 +        identity,
@@ -631,18 +565,18 @@ index 000000000..683a13291
 +
 +#[derive(Deserialize)]
 +#[serde(rename_all = "camelCase")]
-+pub struct LookupFunctionHandleRequest {
++struct LookupFunctionHandleRequest {
 +    handle: String,
 +}
 +
 +#[derive(Serialize)]
 +#[serde(rename_all = "camelCase")]
-+pub struct LookupFunctionHandleResponse {
++struct LookupFunctionHandleResponse {
 +    component: String,
 +    udf_path: String,
 +}
 +
-+pub async fn lookup_function_handle(
++async fn lookup_function_handle(
 +    MtState(st): MtState<LocalAppState>,
 +    ExtractActionIdentity {
 +        identity,
@@ -661,7 +595,20 @@ index 000000000..683a13291
 +    }))
 +}
 +
-+pub fn funrun_snapshot_routes(st: LocalAppState) -> axum::Router {
++pub(crate) fn funrun_callback_routes(st: LocalAppState) -> axum::Router {
++    axum::Router::new()
++        .route("/storage_get_file_entry", post(storage_get_file_entry))
++        .route("/storage_store_file_entry", post(storage_store_file_entry))
++        .route("/lookup_function_handle", post(lookup_function_handle))
++        .layer(DefaultBodyLimit::max(*MAX_BACKEND_RPC_REQUEST_SIZE))
++        .layer(axum::middleware::from_fn_with_state(
++            st.clone(),
++            action_callbacks_middleware::<LocalAppState>,
++        ))
++        .with_state(st)
++}
++
++pub(crate) fn funrun_snapshot_routes(st: LocalAppState) -> axum::Router {
 +    axum::Router::new()
 +        .route(TABLE_COUNTS_ROUTE, post(funrun_table_counts))
 +        .route(TEXT_SEARCH_ROUTE, post(funrun_text_search))
@@ -682,6 +629,58 @@ index 000000000..683a13291
 +    let request =
 +        pb::funrun::SnapshotTextSearchRequest::decode(body).map_err(anyhow::Error::from)?;
 +    Ok(serve_text_search(request).await.encode_to_vec())
++}
++
++#[cfg(test)]
++mod tests {
++    use axum::{
++        extract::FromRequestParts,
++        http::Request,
++    };
++    use common::execution_context::{
++        ClientIp,
++        ClientUserAgent,
++    };
++    use value::DeveloperDocumentId;
++
++    use super::*;
++
++    #[tokio::test]
++    async fn the_extractors_decode_the_headers_funrun_sends() -> anyhow::Result<()> {
++        let context = ExecutionContext::new_from_parts(
++            RequestId::new(),
++            ExecutionId::new(),
++            Some((
++                ComponentId::Child(DeveloperDocumentId::MAX),
++                DeveloperDocumentId::MIN,
++            )),
++            true,
++            RequestMetadata {
++                ip: Some(ClientIp::from("203.0.113.7".to_owned())),
++                user_agent: Some(ClientUserAgent::from("probe/1".to_owned())),
++            },
++        );
++        assert_eq!(
++            CONVEX_ACTIONS_CALLBACK_TOKEN,
++            CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER
++        );
++        let mut request =
++            Request::builder().header(CONVEX_ACTION_FUNCTION_NAME_HEADER, "fns:search");
++        for (name, value) in execution_context_headers(&context) {
++            request = request.header(name, value);
++        }
++        let (mut parts, ()) = request.body(())?.into_parts();
++        let ExtractExecutionContext(decoded) =
++            ExtractExecutionContext::from_request_parts(&mut parts, &())
++                .await
++                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
++        assert_eq!(decoded, context);
++        let ExtractActionName(action_name) = ExtractActionName::from_request_parts(&mut parts, &())
++            .await
++            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
++        assert_eq!(action_name.as_deref(), Some("fns:search"));
++        Ok(())
++    }
 +}
 diff --git a/self-hosted/docker-build/read_credentials.sh b/self-hosted/docker-build/read_credentials.sh
 index f7a79d85a..081c8f173 100644

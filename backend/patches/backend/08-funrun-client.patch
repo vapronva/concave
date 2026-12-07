@@ -1,16 +1,15 @@
 diff --git a/crates/common/src/http/concave.rs b/crates/common/src/http/concave.rs
 new file mode 100644
-index 000000000..145d61789
+index 000000000..57c47c870
 --- /dev/null
 +++ b/crates/common/src/http/concave.rs
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,50 @@
 +use axum::Router;
 +
 +use super::ConvexHttpService;
++use crate::execution_context::ExecutionContext;
 +
 +pub const CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER: &str = "Convex-Action-Callback-Token";
-+pub const CONVEX_EXECUTION_ID_HEADER: &str = "Convex-Execution-Id";
-+pub const CONVEX_ROOT_REQUEST_HEADER: &str = "Convex-Root-Request";
 +pub const CONVEX_ACTION_FUNCTION_NAME_HEADER: &str = "Convex-Action-Function-Name";
 +pub const CONVEX_DEFERRED_AUTH_ERROR_HEADER: &str = "Convex-Deferred-Auth-Error";
 +pub const FUNRUN_CALLBACK_PREFIX: &str = "/instance/funrun";
@@ -24,6 +23,28 @@ index 000000000..145d61789
 +            self.router
 +        }
 +    }
++}
++
++pub fn execution_context_headers(context: &ExecutionContext) -> Vec<(&'static str, String)> {
++    let mut headers = vec![
++        ("Convex-Request-Id", context.request_id.to_string()),
++        ("Convex-Execution-Id", context.execution_id.to_string()),
++        ("Convex-Root-Request", context.is_root().to_string()),
++    ];
++    if let Some((component_id, job_id)) = &context.parent_scheduled_job {
++        headers.push(("Convex-Parent-Scheduled-Job", job_id.to_string()));
++        if let Some(component_id) = component_id.serialize_to_string() {
++            headers.push(("Convex-Parent-Scheduled-Job-Component-Id", component_id));
++        }
++    }
++    if let Some(ip) = &context.request_metadata.ip {
++        headers.push(("Convex-Request-Client-Ip", ip.as_str().to_owned()));
++    }
++    if let Some(user_agent) = &context.request_metadata.user_agent {
++        let user_agent = user_agent.as_str().to_owned();
++        headers.push(("Convex-Request-Client-User-Agent", user_agent));
++    }
++    headers
 +}
 +
 +pub fn is_unsent_cancel(status: &tonic::Status) -> bool {
@@ -129,10 +150,10 @@ index 1039e72da..3340a8431 100644
  #[async_trait]
 diff --git a/crates/function_runner/src/remote.rs b/crates/function_runner/src/remote.rs
 new file mode 100644
-index 000000000..cd05cc12c
+index 000000000..8c1ff1f65
 --- /dev/null
 +++ b/crates/function_runner/src/remote.rs
-@@ -0,0 +1,1054 @@
+@@ -0,0 +1,1050 @@
 +use std::{
 +    collections::{
 +        BTreeMap,
@@ -268,6 +289,7 @@ index 000000000..cd05cc12c
 +};
 +
 +mod proto;
++pub mod shared_isolate;
 +pub mod snapshot_rpc;
 +
 +static FUNRUN_LB_REFRESH_INTERVAL: LazyLock<Duration> =
@@ -345,7 +367,6 @@ index 000000000..cd05cc12c
 +fn funrun_endpoint(uri: &str) -> anyhow::Result<Endpoint> {
 +    Ok(Endpoint::from_shared(uri.to_string())
 +        .with_context(|| format!("invalid funrun endpoint {uri}"))?
-+        .tcp_nodelay(true)
 +        .connect_timeout(FUNRUN_CONNECT_TIMEOUT)
 +        .http2_keep_alive_interval(FUNRUN_KEEPALIVE_INTERVAL)
 +        .keep_alive_timeout(FUNRUN_KEEPALIVE_TIMEOUT)
@@ -598,19 +619,11 @@ index 000000000..cd05cc12c
 +
 +    async fn run_function_attempt(
 +        &self,
-+        udf_type: UdfType,
 +        request: &pb::funrun::RunFunctionRequest,
 +        log_line_sender: &Option<mpsc::UnboundedSender<LogLine>>,
 +    ) -> Result<pb::funrun::RunFunctionResult, AttemptFailure> {
 +        let req = self.authenticated_request(request.clone())?;
-+        let call = self.stream_run_function(req, log_line_sender);
-+        if has_deadline(udf_type) {
-+            timeout(FUNRUN_RESPONSE_TIMEOUT, call)
-+                .await
-+                .map_err(|_| AttemptFailure::TimedOut)?
-+        } else {
-+            call.await
-+        }
++        self.stream_run_function(req, log_line_sender).await
 +    }
 +
 +    async fn stream_run_function(
@@ -697,7 +710,6 @@ index 000000000..cd05cc12c
 +            None => (None, None),
 +        };
 +        Ok(pb::funrun::RunFunctionRequest {
-+            instance_name: self.instance_name.clone(),
 +            udf_type: pb::common::UdfType::from(udf_type) as i32,
 +            identity: Some(identity.try_into()?),
 +            ts: Some(ts.into()),
@@ -748,16 +760,22 @@ index 000000000..cd05cc12c
 +            .then(|| self.snapshot_pins.pin(ts))
 +            .flatten();
 +        self.wait_for_endpoints().await?;
++        let rpc = "funrun RunFunction failed";
++        let call = self.with_retries(udf_type, rpc, || {
++            self.run_function_attempt(&request, &log_line_sender)
++        });
 +        let pb::funrun::RunFunctionResult {
 +            outcome,
 +            final_transaction,
 +            usage_stats,
 +            http_route_unmatched: _,
-+        } = self
-+            .with_retries(udf_type, "funrun RunFunction failed", || {
-+                self.run_function_attempt(udf_type, &request, &log_line_sender)
-+            })
-+            .await?;
++        } = if has_deadline(udf_type) {
++            timeout(FUNRUN_RESPONSE_TIMEOUT, call)
++                .await
++                .map_err(|_| AttemptFailure::TimedOut.into_error(rpc))??
++        } else {
++            call.await?
++        };
 +        let outcome = FunctionOutcome::from_proto(
 +            outcome.context("funrun response missing outcome")?,
 +            path_and_args,
@@ -839,7 +857,6 @@ index 000000000..cd05cc12c
 +                None => None,
 +            };
 +            let request = pb::funrun::RunHttpActionRequest {
-+                instance_name: self.instance_name.clone(),
 +                identity: Some(identity.try_into()?),
 +                ts: Some(ts.into()),
 +                existing_writes: writes_to_proto(existing_writes)?,
@@ -1601,6 +1618,41 @@ index 000000000..73613dfbf
 +        assert_eq!(reads, decoded);
 +    }
 +}
+diff --git a/crates/function_runner/src/remote/shared_isolate.rs b/crates/function_runner/src/remote/shared_isolate.rs
+new file mode 100644
+index 000000000..091d79c57
+--- /dev/null
++++ b/crates/function_runner/src/remote/shared_isolate.rs
+@@ -0,0 +1,29 @@
++use std::time::Duration;
++
++use common::{
++    knobs::FUNRUN_ISOLATE_ACTIVE_THREADS,
++    runtime::Runtime,
++};
++use isolate::{
++    isolate_worker::FunctionRunnerIsolateWorker,
++    ConcurrencyLimiter,
++    IsolateConfig,
++};
++
++const ACTIVE_CONCURRENCY_PERMITS_LOG_FREQUENCY: Duration = Duration::from_secs(10);
++
++pub fn funrun_isolate_worker<RT: Runtime>(rt: &RT) -> FunctionRunnerIsolateWorker<RT> {
++    let concurrency_limiter = if *FUNRUN_ISOLATE_ACTIVE_THREADS > 0 {
++        ConcurrencyLimiter::new(*FUNRUN_ISOLATE_ACTIVE_THREADS)
++    } else {
++        ConcurrencyLimiter::unlimited()
++    };
++    rt.spawn_background(
++        "concurrency_logger",
++        concurrency_limiter.go_log(rt.clone(), ACTIVE_CONCURRENCY_PERMITS_LOG_FREQUENCY),
++    );
++    FunctionRunnerIsolateWorker::new(
++        rt.clone(),
++        IsolateConfig::new("funrun", concurrency_limiter),
++    )
++}
 diff --git a/crates/function_runner/src/remote/snapshot_rpc.rs b/crates/function_runner/src/remote/snapshot_rpc.rs
 new file mode 100644
 index 000000000..4fd087eba
@@ -2094,52 +2146,6 @@ index 000000000..4fd087eba
 +        assert_eq!(text_search_results(response)?, (revisions_with_keys, 42));
 +        Ok(())
 +    }
-+}
-diff --git a/crates/function_runner/src/server.rs b/crates/function_runner/src/server.rs
-index 036e436b9..f9de3dd4a 100644
---- a/crates/function_runner/src/server.rs
-+++ b/crates/function_runner/src/server.rs
-@@ -207,6 +207,7 @@ impl<RT: Runtime> StorageForDeployment<RT> for DeploymentStorage {
-     }
- }
- 
-+pub mod shared_isolate;
- pub struct FunctionRunnerCore<RT: Runtime, S: StorageForDeployment<RT>> {
-     rt: RT,
-     storage: S,
-diff --git a/crates/function_runner/src/server/shared_isolate.rs b/crates/function_runner/src/server/shared_isolate.rs
-new file mode 100644
-index 000000000..3fefd5eda
---- /dev/null
-+++ b/crates/function_runner/src/server/shared_isolate.rs
-@@ -0,0 +1,28 @@
-+use std::time::Duration;
-+
-+use common::knobs::FUNRUN_ISOLATE_ACTIVE_THREADS;
-+use isolate::{
-+    isolate_worker::FunctionRunnerIsolateWorker,
-+    ConcurrencyLimiter,
-+    IsolateConfig,
-+};
-+
-+use super::*;
-+
-+const ACTIVE_CONCURRENCY_PERMITS_LOG_FREQUENCY: Duration = Duration::from_secs(10);
-+
-+pub fn funrun_isolate_worker<RT: Runtime>(rt: &RT) -> FunctionRunnerIsolateWorker<RT> {
-+    let concurrency_limiter = if *FUNRUN_ISOLATE_ACTIVE_THREADS > 0 {
-+        ConcurrencyLimiter::new(*FUNRUN_ISOLATE_ACTIVE_THREADS)
-+    } else {
-+        ConcurrencyLimiter::unlimited()
-+    };
-+    rt.spawn_background(
-+        "concurrency_logger",
-+        concurrency_limiter.go_log(rt.clone(), ACTIVE_CONCURRENCY_PERMITS_LOG_FREQUENCY),
-+    );
-+    FunctionRunnerIsolateWorker::new(
-+        rt.clone(),
-+        IsolateConfig::new("funrun", concurrency_limiter),
-+    )
 +}
 diff --git a/crates/isolate/src/client.rs b/crates/isolate/src/client.rs
 index 107a7e8da..6d30684c2 100644

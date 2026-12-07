@@ -1,6 +1,6 @@
 diff --git a/crates/pb/protos/funrun.proto b/crates/pb/protos/funrun.proto
 new file mode 100644
-index 000000000..fff60d6bf
+index 000000000..f432f9243
 --- /dev/null
 +++ b/crates/pb/protos/funrun.proto
 @@ -0,0 +1,200 @@
@@ -23,7 +23,7 @@ index 000000000..fff60d6bf
 +}
 +
 +message RunFunctionRequest {
-+  string instance_name = 1;
++  reserved 1;
 +
 +  common.UdfType udf_type = 2;
 +
@@ -73,7 +73,7 @@ index 000000000..fff60d6bf
 +}
 +
 +message RunHttpActionRequest {
-+  string instance_name = 1;
++  reserved 1;
 +
 +  convex_identity.UncheckedIdentity identity = 2;
 +

@@ -59,10 +59,10 @@ index 000000000..597641400
 +workspace = true
 diff --git a/crates/funrun_server/src/callbacks.rs b/crates/funrun_server/src/callbacks.rs
 new file mode 100644
-index 000000000..3bed219d5
+index 000000000..c7dfed81e
 --- /dev/null
 +++ b/crates/funrun_server/src/callbacks.rs
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,643 @@
 +use anyhow::Context;
 +use async_trait::async_trait;
 +use common::{
@@ -76,15 +76,11 @@ index 000000000..3bed219d5
 +        ExecutionContext,
 +        RequestId,
 +    },
-+    http::{
-+        concave::{
-+            CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER,
-+            CONVEX_ACTION_FUNCTION_NAME_HEADER,
-+            CONVEX_DEFERRED_AUTH_ERROR_HEADER,
-+            CONVEX_EXECUTION_ID_HEADER,
-+            CONVEX_ROOT_REQUEST_HEADER,
-+        },
-+        CONVEX_REQUEST_ID_HEADER,
++    http::concave::{
++        execution_context_headers,
++        CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER,
++        CONVEX_ACTION_FUNCTION_NAME_HEADER,
++        CONVEX_DEFERRED_AUTH_ERROR_HEADER,
 +    },
 +    runtime::UnixTimestamp,
 +    types::{
@@ -147,21 +143,9 @@ index 000000000..3bed219d5
 +        let mut req = self
 +            .client
 +            .post(self.url(path))
-+            .header(CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER, &self.callback_token)
-+            .header(CONVEX_REQUEST_ID_HEADER, context.request_id.to_string())
-+            .header(CONVEX_EXECUTION_ID_HEADER, context.execution_id.to_string())
-+            .header(CONVEX_ROOT_REQUEST_HEADER, context.is_root().to_string());
-+        if let Some((component_id, job_id)) = &context.parent_scheduled_job {
-+            req = req.header("Convex-Parent-Scheduled-Job", job_id.to_string());
-+            if let Some(serialized) = component_id.serialize_to_string() {
-+                req = req.header("Convex-Parent-Scheduled-Job-Component-Id", serialized);
-+            }
-+        }
-+        if let Some(ip) = &context.request_metadata.ip {
-+            req = req.header("Convex-Request-Client-Ip", ip.as_str());
-+        }
-+        if let Some(user_agent) = &context.request_metadata.user_agent {
-+            req = req.header("Convex-Request-Client-User-Agent", user_agent.as_str());
++            .header(CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER, &self.callback_token);
++        for (name, value) in execution_context_headers(context) {
++            req = req.header(name, value);
 +        }
 +        if *identity != self.request_identity {
 +            return req;
@@ -724,10 +708,10 @@ index 000000000..3bed219d5
 +}
 diff --git a/crates/funrun_server/src/config.rs b/crates/funrun_server/src/config.rs
 new file mode 100644
-index 000000000..849df9c06
+index 000000000..f95d2f7b9
 --- /dev/null
 +++ b/crates/funrun_server/src/config.rs
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,79 @@
 +use std::{
 +    net::SocketAddr,
 +    str::FromStr,
@@ -744,9 +728,7 @@ index 000000000..849df9c06
 +    pub db_spec: String,
 +}
 +
-+#[derive(
-+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, strum::Display, strum::EnumString,
-+)]
++#[derive(Clone, Copy, Default, serde::Serialize, strum::Display, strum::EnumString)]
 +#[serde(rename_all = "lowercase")]
 +#[strum(serialize_all = "lowercase")]
 +pub enum FunrunMode {
@@ -937,10 +919,10 @@ index 000000000..7875397d2
 +}
 diff --git a/crates/funrun_server/src/main.rs b/crates/funrun_server/src/main.rs
 new file mode 100644
-index 000000000..227676d08
+index 000000000..0ec34066e
 --- /dev/null
 +++ b/crates/funrun_server/src/main.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,276 @@
 +#![recursion_limit = "256"]
 +
 +use std::sync::{
@@ -1205,24 +1187,15 @@ index 000000000..227676d08
 +}
 +
 +async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
-+    if !*shutdown_rx.borrow() {
-+        let _ = shutdown_rx.changed().await;
-+    }
++    let _ = shutdown_rx.wait_for(|&stopping| stopping).await;
 +}
 +
 +async fn shutdown_signal() {
-+    #[cfg(unix)]
-+    {
-+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-+            .expect("install SIGTERM handler");
-+        tokio::select! {
-+            _ = term.recv() => {},
-+            _ = tokio::signal::ctrl_c() => {},
-+        }
-+    }
-+    #[cfg(not(unix))]
-+    {
-+        let _ = tokio::signal::ctrl_c().await;
++    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
++        .expect("install SIGTERM handler");
++    tokio::select! {
++        _ = term.recv() => {},
++        _ = tokio::signal::ctrl_c() => {},
 +    }
 +    tracing::info!("[convex-funrun] shutdown signal; readiness now 503, draining before gRPC stop");
 +}
@@ -1306,10 +1279,10 @@ index 000000000..c54c549d4
 +}
 diff --git a/crates/funrun_server/src/service.rs b/crates/funrun_server/src/service.rs
 new file mode 100644
-index 000000000..81ce690ea
+index 000000000..4c4ddaa5a
 --- /dev/null
 +++ b/crates/funrun_server/src/service.rs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,599 @@
 +use std::{
 +    collections::BTreeMap,
 +    pin::Pin,
@@ -1579,7 +1552,6 @@ index 000000000..81ce690ea
 +        part_tx: &mpsc::Sender<Result<pb::funrun::RunFunctionResponsePart, Status>>,
 +    ) -> anyhow::Result<pb::funrun::RunFunctionResult> {
 +        let pb::funrun::RunFunctionRequest {
-+            instance_name: _,
 +            udf_type,
 +            identity,
 +            ts,
@@ -1654,7 +1626,6 @@ index 000000000..81ce690ea
 +        part_tx: &mpsc::Sender<Result<pb::funrun::HttpActionResponsePart, Status>>,
 +    ) -> anyhow::Result<pb::funrun::RunFunctionResult> {
 +        let pb::funrun::RunHttpActionRequest {
-+            instance_name: _,
 +            identity,
 +            ts,
 +            existing_writes,
@@ -1729,10 +1700,6 @@ index 000000000..81ce690ea
 +                    }
 +                    break result;
 +                },
-+                _ = part_tx.closed().fuse() => {
-+                    drop(run_fut);
-+                    anyhow::bail!(ErrorMetadata::client_disconnect());
-+                },
 +                part = inner_response_stream.select_next_some() => {
 +                    if forward_http_part(part_tx, part).await.is_err() {
 +                        anyhow::bail!(ErrorMetadata::client_disconnect());
@@ -1785,10 +1752,6 @@ index 000000000..81ce690ea
 +                        forward_log_line(part_tx, log_line).await;
 +                    }
 +                    return result;
-+                },
-+                _ = part_tx.closed().fuse() => {
-+                    drop(run_fut);
-+                    anyhow::bail!(ErrorMetadata::client_disconnect());
 +                },
 +                maybe_line = log_lines.select_next_some() => {
 +                    forward_log_line(part_tx, maybe_line).await;
@@ -1921,10 +1884,10 @@ index 000000000..81ce690ea
 +}
 diff --git a/crates/funrun_server/src/snapshot.rs b/crates/funrun_server/src/snapshot.rs
 new file mode 100644
-index 000000000..2146c1a03
+index 000000000..799c28f8d
 --- /dev/null
 +++ b/crates/funrun_server/src/snapshot.rs
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,494 @@
 +use std::{
 +    sync::{
 +        Arc,
@@ -1970,10 +1933,12 @@ index 000000000..2146c1a03
 +    ErrorMetadata,
 +    ErrorMetadataAnyhowExt,
 +};
-+use function_runner::server::{
-+    shared_isolate::funrun_isolate_worker,
-+    DeploymentStorage,
-+    FunctionRunnerCore,
++use function_runner::{
++    remote::shared_isolate::funrun_isolate_worker,
++    server::{
++        DeploymentStorage,
++        FunctionRunnerCore,
++    },
 +};
 +use futures::FutureExt;
 +use indexing::index_reader::{
@@ -2198,7 +2163,7 @@ index 000000000..2146c1a03
 +            "[convex-funrun] warm follower snapshot at {}",
 +            database.now_ts_for_reads()
 +        );
-+        let tailer = database.follower_tailer_client().await?;
++        let tailer = database.follower_tailer_client()?;
 +        Ok((
 +            SnapshotSource::Follower { database, tailer },
 +            retention_validator,

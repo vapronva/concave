@@ -1,8 +1,8 @@
 diff --git a/crates/common/src/persistence/mod.rs b/crates/common/src/persistence/mod.rs
-index 14c3fc7c2..989398fb3 100644
+index 3534232d3..c1aef019c 100644
 --- a/crates/common/src/persistence/mod.rs
 +++ b/crates/common/src/persistence/mod.rs
-@@ -447,6 +447,10 @@ pub trait Persistence: Sync + Send + 'static {
+@@ -455,6 +455,10 @@ pub trait Persistence: Sync + Send + 'static {
      async fn finish_loading(&self) -> anyhow::Result<()> {
          Ok(())
      }

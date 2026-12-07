@@ -94,10 +94,10 @@ index 000000000..67b42f241
 +}
 diff --git a/crates/local_backend/src/leadership.rs b/crates/local_backend/src/leadership.rs
 new file mode 100644
-index 000000000..ebb694bc0
+index 000000000..3f30d5028
 --- /dev/null
 +++ b/crates/local_backend/src/leadership.rs
-@@ -0,0 +1,1182 @@
+@@ -0,0 +1,1185 @@
 +use std::{
 +    convert::Infallible,
 +    future::Future,
@@ -203,6 +203,7 @@ index 000000000..ebb694bc0
 +    Service,
 +    ServiceExt,
 +};
++use tower_http::limit::RequestBodyLimitLayer;
 +use value::TableNamespace;
 +
 +use crate::{
@@ -546,11 +547,13 @@ index 000000000..ebb694bc0
 +        lease_ts: Option<i64>,
 +    ) -> anyhow::Result<()> {
 +        let snapshot = crate::node_action_callbacks::funrun_snapshot_routes(app.clone());
++        let funrun_only = crate::node_action_callbacks::funrun_callback_routes(app.clone());
 +        let callbacks = crate::router::action_callback_routes(app.clone())
 +            .with_state(app.clone())
++            .merge(funrun_only.clone())
 +            .merge(snapshot.clone());
 +        let router = admitted(
-+            crate::router::router(app.clone()),
++            crate::router::router(app.clone()).nest("/api/actions", funrun_only),
 +            "backend",
 +            *HTTP_SERVER_MAX_CONCURRENT_REQUESTS,
 +            control_routes(self.clone())
@@ -620,7 +623,7 @@ index 000000000..ebb694bc0
 +    Ok(())
 +}
 +
-+pub fn with_funrun(
++pub(crate) fn with_funrun(
 +    local: Arc<dyn FunctionRunner<ProdRuntime>>,
 +    config: &LocalConfig,
 +    database: &Database<ProdRuntime>,
@@ -648,7 +651,7 @@ index 000000000..ebb694bc0
 +        .filter(|addr| !addr.is_empty())
 +}
 +
-+pub struct RedactClientLogs(pub bool);
++pub(crate) struct RedactClientLogs(pub(crate) bool);
 +
 +#[async_trait]
 +impl<RT: Runtime> LogVisibility<RT> for RedactClientLogs {
@@ -662,7 +665,13 @@ index 000000000..ebb694bc0
 +    }
 +}
 +
-+pub async fn buffer_request_body(request: Request<Body>, next: Next) -> Response {
++const HTTP_ACTION_REQUEST_BODY_LIMIT: usize = 20 << 20;
++
++pub(crate) fn http_action_body_limit() -> RequestBodyLimitLayer {
++    RequestBodyLimitLayer::new(HTTP_ACTION_REQUEST_BODY_LIMIT)
++}
++
++pub(crate) async fn buffer_request_body(request: Request<Body>, next: Next) -> Response {
 +    let (parts, body) = request.into_parts();
 +    let error = match axum::body::to_bytes(body, usize::MAX).await {
 +        Ok(body) => return next.run(Request::from_parts(parts, Body::from(body))).await,
@@ -779,25 +788,22 @@ index 000000000..ebb694bc0
 +    config: &LocalConfig,
 +    runtime: ProdRuntime,
 +) -> anyhow::Result<bool> {
-+    match postgres_seed(config, runtime)? {
-+        PersistenceSeed::Postgres {
-+            config: pg_config,
-+            options,
-+        } => {
-+            let pool = PostgresPersistence::create_pool(pg_config)
-+                .context("failed to create postgres pool")?;
-+            let reader_options = PostgresReaderOptions {
-+                version: options.version,
-+                schema: options.schema,
-+                instance_name: options.instance_name,
-+                multitenant: options.multitenant,
-+            };
-+            PostgresPersistence::schema_initialized(pool, reader_options).await
-+        },
-+        PersistenceSeed::Sqlite { .. } | PersistenceSeed::MySql { .. } => {
-+            anyhow::bail!("the boot-role probe requires a Postgres persistence backend")
-+        },
-+    }
++    let PersistenceSeed::Postgres {
++        config: pg_config,
++        options,
++    } = postgres_seed(config, runtime)?
++    else {
++        anyhow::bail!("the boot-role probe requires a Postgres persistence backend");
++    };
++    let pool =
++        PostgresPersistence::create_pool(pg_config).context("failed to create postgres pool")?;
++    let reader_options = PostgresReaderOptions {
++        version: options.version,
++        schema: options.schema,
++        instance_name: options.instance_name,
++        multitenant: options.multitenant,
++    };
++    PostgresPersistence::schema_initialized(pool, reader_options).await
 +}
 +
 +fn control_plane_token_from_env() -> Option<String> {
@@ -998,7 +1004,6 @@ index 000000000..ebb694bc0
 +    let tailer_healthy = node
 +        .database
 +        .follower_tailer_client()
-+        .await
 +        .ok()
 +        .map(|tailer| tailer.is_healthy());
 +    axum::Json(LeadershipResponse {
@@ -1070,9 +1075,7 @@ index 000000000..ebb694bc0
 +    {
 +        Ok(p) => p,
 +        Err(e) => {
-+            tracing::warn!(
-+                "[concave] promotion could not acquire the lease; staying follower: {e:#}"
-+            );
++            tracing::warn!("[concave] promotion aborted at the lease connect: {e:#}");
 +            node.role.abort_promotion();
 +            return;
 +        },
@@ -1281,7 +1284,7 @@ index 000000000..ebb694bc0
 +    }
 +}
 diff --git a/crates/local_backend/src/router.rs b/crates/local_backend/src/router.rs
-index 608ff8589..18c45c67f 100644
+index 608ff8589..4f1803361 100644
 --- a/crates/local_backend/src/router.rs
 +++ b/crates/local_backend/src/router.rs
 @@ -18,12 +18,9 @@ use axum::{
@@ -1300,30 +1303,7 @@ index 608ff8589..18c45c67f 100644
      },
      knobs::{
          AIRBYTE_STREAMING_IMPORT_REQUEST_SIZE_LIMIT,
-@@ -45,6 +42,7 @@ use tower_http::{
-         CorsLayer,
-     },
-     decompression::RequestDecompressionLayer,
-+    limit::RequestBodyLimitLayer,
- };
- use utoipa::{
-     openapi::security::{
-@@ -103,11 +101,14 @@ use crate::{
-         internal_action_post,
-         internal_mutation_post,
-         internal_query_post,
-+        lookup_function_handle,
-         schedule_job,
-         storage_delete,
-         storage_generate_upload_url,
-+        storage_get_file_entry,
-         storage_get_metadata,
-         storage_get_url,
-+        storage_store_file_entry,
-         vector_search,
-     },
-     public_api::public_api_router,
-@@ -353,8 +354,7 @@ pub fn router(st: LocalAppState) -> Router {
+@@ -353,8 +350,7 @@ pub fn router(st: LocalAppState) -> Router {
          .route("/schema_state/{schema_id}", get(schema_state))
          .route("/stream_udf_execution", get(stream_udf_execution))
          .route("/stream_function_logs", get(stream_function_logs))
@@ -1333,7 +1313,7 @@ index 608ff8589..18c45c67f 100644
  
      let snapshot_export_routes = Router::new()
          .route("/request/zip", post(request_zip_export))
-@@ -388,6 +388,10 @@ pub fn router(st: LocalAppState) -> Router {
+@@ -388,6 +384,10 @@ pub fn router(st: LocalAppState) -> Router {
          .nest("/actions", action_callback_routes(st.clone()))
          .nest("/export", snapshot_export_routes)
          .nest("/streaming_import", streaming_import_routes())
@@ -1344,34 +1324,18 @@ index 608ff8589..18c45c67f 100644
          .nest("/v1", platform_routes);
  
      // Endpoints migrated to use the RouterState trait instead of application.
-@@ -472,6 +476,9 @@ where
-         .route("/storage_get_url", post(storage_get_url))
-         .route("/storage_get_metadata", post(storage_get_metadata))
-         .route("/storage_delete", post(storage_delete))
-+        .route("/storage_get_file_entry", post(storage_get_file_entry))
-+        .route("/storage_store_file_entry", post(storage_store_file_entry))
-+        .route("/lookup_function_handle", post(lookup_function_handle))
-         .route("/audit_log", post(audit_log))
-         // All routes above this line get the increased limit
-         .layer(DefaultBodyLimit::max(*MAX_BACKEND_RPC_REQUEST_SIZE))
-@@ -492,10 +499,16 @@ where
-         .route("/cancel_import", post(cancel_import))
- }
- 
-+const HTTP_ACTION_REQUEST_BODY_LIMIT: usize = 20 << 20;
-+
- pub fn http_action_routes() -> Router<RouterState> {
+@@ -496,6 +496,10 @@ pub fn http_action_routes() -> Router<RouterState> {
      Router::new()
          .route("/{*rest}", http_action_handler())
          .route("/", http_action_handler())
 +        .layer(axum::middleware::from_fn(
 +            crate::leadership::buffer_request_body,
 +        ))
-+        .layer(RequestBodyLimitLayer::new(HTTP_ACTION_REQUEST_BODY_LIMIT))
++        .layer(crate::leadership::http_action_body_limit())
  }
  
  pub fn app_metrics_routes<S>() -> Router<S>
-@@ -618,6 +631,10 @@ where
+@@ -618,6 +622,10 @@ where
  }
  
  pub fn cors() -> CorsLayer {

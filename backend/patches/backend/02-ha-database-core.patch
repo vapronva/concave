@@ -1,5 +1,5 @@
 diff --git a/crates/database/src/database.rs b/crates/database/src/database.rs
-index ee45753a5..d3858dbaa 100644
+index ee45753a5..75d40d116 100644
 --- a/crates/database/src/database.rs
 +++ b/crates/database/src/database.rs
 @@ -292,6 +292,8 @@ pub const MAX_OVERLOADED_FAILURES: u32 = 20;
@@ -109,26 +109,23 @@ index ee45753a5..d3858dbaa 100644
      }
  
      /// Load the set of documents and tombstones in the given table between
-@@ -1802,14 +1798,12 @@ impl<RT: Runtime> Database<RT> {
+@@ -1802,11 +1798,13 @@ impl<RT: Runtime> Database<RT> {
                      .as_ref()
                      .map(|snapshot| snapshot.table_registry.table_mapping().clone()),
              )) as Arc<dyn IndexReader>;
 -            if let Some(snapshot) = snapshot {
 +            if let Some(snapshot) = snapshot
-+                && let Some(handle) = self.index_cache_handle()
++                && let Some(index_cache_handle) = self.index_cache_handle()
 +            {
                  // TODO: it is probably OK to still use the index cache even if
                  // we don't have an index_registry at the same timestamp.
--                reader = Arc::new(
+                 reader = Arc::new(
 -                    self.index_cache_handle
--                        .clone()
--                        .caching_index_reader(reader, snapshot.index_registry),
--                );
-+                reader = Arc::new(handle.caching_index_reader(reader, snapshot.index_registry));
-             }
-             let index_page = reader
-                 .index_page(index, tablet_id, interval, order, max_size)
-@@ -2067,14 +2061,14 @@ impl<RT: Runtime> Database<RT> {
++                    index_cache_handle
+                         .clone()
+                         .caching_index_reader(reader, snapshot.index_registry),
+                 );
+@@ -2067,14 +2065,14 @@ impl<RT: Runtime> Database<RT> {
                      RepeatablePersistence::new(
                          self.reader.clone(),
                          repeatable_ts,
@@ -145,7 +142,7 @@ index ee45753a5..d3858dbaa 100644
                  index_cache,
              ),
              Arc::new(TextIndexManagerSnapshot::new(
-@@ -2139,7 +2133,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2139,7 +2137,7 @@ impl<RT: Runtime> Database<RT> {
              snapshot,
              table_summaries: None,
              persistence_snapshot: repeatable_persistence.read_snapshot(ts)?,
@@ -154,7 +151,7 @@ index ee45753a5..d3858dbaa 100644
              persistence_reader: self.reader.clone(),
              retention_validator: self.retention_validator(),
          })
-@@ -2161,7 +2155,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2161,7 +2159,7 @@ impl<RT: Runtime> Database<RT> {
          task::consume_budget().await;
          let readonly = transaction.is_readonly();
          let result = self
@@ -163,7 +160,7 @@ index ee45753a5..d3858dbaa 100644
              .commit(transaction, write_source.into())
              .await?;
          if !readonly {
-@@ -2175,7 +2169,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2175,7 +2173,7 @@ impl<RT: Runtime> Database<RT> {
          &self,
          tables: BTreeSet<TableName>,
      ) -> anyhow::Result<()> {
@@ -172,7 +169,7 @@ index ee45753a5..d3858dbaa 100644
      }
  
      pub fn write_commits_since_load(&self) -> usize {
-@@ -2186,14 +2180,14 @@ impl<RT: Runtime> Database<RT> {
+@@ -2186,14 +2184,14 @@ impl<RT: Runtime> Database<RT> {
      /// N.B. Only use this function for user subscriptions. System subscriptions
      /// should use `subscribe_and_wait_for_invalidation`.
      pub async fn subscribe(&self, token: Token) -> anyhow::Result<Subscription> {
@@ -189,7 +186,7 @@ index ee45753a5..d3858dbaa 100644
          let invalid_ts = subscription.wait_for_invalidation().await;
          let current_ts = self.now_ts_for_reads();
          metrics::log_subscription_invalidation_lag(invalid_ts, *current_ts);
-@@ -2646,11 +2640,11 @@ impl<RT: Runtime> Database<RT> {
+@@ -2646,11 +2644,11 @@ impl<RT: Runtime> Database<RT> {
          ts: Timestamp,
      ) -> anyhow::Result<Result<Token, Option<Timestamp>>> {
          let _timer = metrics::refresh_token_timer();
@@ -204,7 +201,7 @@ index ee45753a5..d3858dbaa 100644
      }
  
      pub fn memory_consistency_check(&self) -> anyhow::Result<()> {
-@@ -2806,7 +2800,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2806,7 +2804,7 @@ impl<RT: Runtime> Database<RT> {
          &self,
          search_type: SearchType,
      ) -> SearchFlusherWakeSubscriber {
@@ -215,7 +212,7 @@ index ee45753a5..d3858dbaa 100644
  
 diff --git a/crates/database/src/database/ha.rs b/crates/database/src/database/ha.rs
 new file mode 100644
-index 000000000..b5846870d
+index 000000000..197a5ed11
 --- /dev/null
 +++ b/crates/database/src/database/ha.rs
 @@ -0,0 +1,280 @@
@@ -357,7 +354,7 @@ index 000000000..b5846870d
 +        Ok(database)
 +    }
 +
-+    pub async fn follower_tailer_client(&self) -> anyhow::Result<FollowerTailerClient> {
++    pub fn follower_tailer_client(&self) -> anyhow::Result<FollowerTailerClient> {
 +        self.leader_state
 +            .read()
 +            .follower_tailer
@@ -501,10 +498,10 @@ index 000000000..b5846870d
 +}
 diff --git a/crates/database/src/follower_tailer.rs b/crates/database/src/follower_tailer.rs
 new file mode 100644
-index 000000000..492a5afb6
+index 000000000..ed778bf57
 --- /dev/null
 +++ b/crates/database/src/follower_tailer.rs
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,609 @@
 +use std::{
 +    ops::Bound,
 +    sync::Arc,
@@ -569,6 +566,7 @@ index 000000000..492a5afb6
 +        Snapshot,
 +        SnapshotManager,
 +    },
++    table_summary::TableSummarySnapshot,
 +    write_log::PendingWrites,
 +    write_throughput_limiter::WriteVolume,
 +    DatabaseSnapshot,
@@ -581,8 +579,8 @@ index 000000000..492a5afb6
 +
 +#[derive(Clone, Copy, Debug)]
 +pub struct FollowerOptions {
-+    pub max_backoff: Duration,
-+    pub vector_indexes: bool,
++    pub(crate) max_backoff: Duration,
++    pub(crate) vector_indexes: bool,
 +}
 +
 +impl FollowerOptions {
@@ -632,6 +630,23 @@ index 000000000..492a5afb6
 +    floor.is_some_and(|floor| ts >= floor).then_some(ts)
 +}
 +
++pub(crate) async fn checkpoint_in_retention(
++    stored: Option<(TableSummarySnapshot, RepeatableTimestamp)>,
++    retention_validator: &dyn RetentionValidator,
++) -> anyhow::Result<Option<(TableSummarySnapshot, RepeatableTimestamp)>> {
++    let Some((_, ts)) = &stored else {
++        return Ok(None);
++    };
++    if *ts >= retention_validator.min_document_snapshot_ts().await? {
++        return Ok(stored);
++    }
++    tracing::warn!(
++        "[concave] table summary checkpoint at {ts} fell out of document retention; recomputing \
++         from the tables"
++    );
++    Ok(None)
++}
++
 +type PromoteRequest = oneshot::Sender<anyhow::Result<Writer<SnapshotManager>>>;
 +type PromoteSignal = Result<PromoteRequest, oneshot::error::RecvError>;
 +type PromoteReceiver = Fuse<oneshot::Receiver<PromoteRequest>>;
@@ -644,7 +659,7 @@ index 000000000..492a5afb6
 +}
 +
 +impl FollowerTailerClient {
-+    pub fn is_running(&self) -> bool {
++    fn is_running(&self) -> bool {
 +        self.progress.has_changed().is_ok()
 +    }
 +
@@ -842,70 +857,82 @@ index 000000000..492a5afb6
 +            if let Some(signal) = (&mut *promote_rx).now_or_never() {
 +                return signal;
 +            }
-+            let wait = match self.tail_once(tailed_ts).await {
++            let (wait, healthy) = match self.tail_once(tailed_ts).await {
 +                Ok(()) => {
 +                    backoff.reset();
 +                    deterministic_failures = 0;
-+                    self.poll_interval
++                    (self.poll_interval, true)
 +                },
 +                Err(e) => {
-+                    let transient = is_transient_db_error(&e);
++                    let postgres_reachable = self.postgres_reachable().await;
++                    let transient = !postgres_reachable || is_transient_db_error(&e);
 +                    if !transient {
 +                        deterministic_failures += 1;
 +                    }
-+                    if e.is_out_of_retention()
-+                        || deterministic_failures >= MAX_DETERMINISTIC_TAIL_FAILURES
-+                    {
++                    let wedged = deterministic_failures >= MAX_DETERMINISTIC_TAIL_FAILURES;
++                    if e.is_out_of_retention() || wedged {
 +                        deterministic_failures = 0;
-+                        tracing::warn!(
-+                            "[follower-tailer] tail at {tailed_ts} failed; cold-reloading: {e:#}"
-+                        );
-+                        match self.cold_reload(*tailed_ts).await {
-+                            Ok(new_ts) => {
-+                                *tailed_ts = new_ts;
-+                                backoff.reset();
-+                                tracing::info!(
-+                                    "[follower-tailer] cold reload complete; resuming tail at \
-+                                     {tailed_ts}"
-+                                );
-+                                Duration::ZERO
-+                            },
-+                            Err(e) => {
-+                                let delay = backoff.fail(&mut self.runtime.rng());
-+                                report_error(
-+                                    &mut e.context("FollowerLogTailer cold reload failed"),
-+                                )
-+                                .await;
-+                                tracing::error!(
-+                                    "[follower-tailer] cold reload failed (attempt {}); retrying \
-+                                     in {:.1}s",
-+                                    backoff.failures(),
-+                                    delay.as_secs_f32(),
-+                                );
-+                                delay
-+                            },
-+                        }
++                        let wait = self.cold_reload_after(e, tailed_ts, &mut backoff).await;
++                        let healthy = backoff.failures() == 0 || self.postgres_reachable().await;
++                        (wait, healthy)
 +                    } else {
-+                        let delay = backoff.fail(&mut self.runtime.rng());
-+                        if !transient {
-+                            report_error(&mut e.context("FollowerLogTailer tail failed")).await;
-+                        }
-+                        tracing::error!(
-+                            "[follower-tailer] tail step failed (attempt {}, \
-+                             transient={transient}); retrying in {:.1}s",
-+                            backoff.failures(),
-+                            delay.as_secs_f32(),
-+                        );
-+                        delay
++                        let wait = self.back_off_after(e, transient, &mut backoff).await;
++                        (wait, postgres_reachable)
 +                    }
 +                },
 +            };
-+            let healthy = backoff.failures() == 0 || self.postgres_reachable().await;
 +            self.healthy.send_replace(healthy);
 +            if let Some(signal) = self.pause(wait, promote_rx, backoff.failures() == 0).await {
 +                return signal;
 +            }
 +        }
++    }
++
++    async fn back_off_after(
++        &self,
++        e: anyhow::Error,
++        transient: bool,
++        backoff: &mut Backoff,
++    ) -> Duration {
++        let delay = backoff.fail(&mut self.runtime.rng());
++        tracing::error!(
++            "[follower-tailer] tail step failed (attempt {}, transient={transient}); retrying in \
++             {:.1}s: {e:#}",
++            backoff.failures(),
++            delay.as_secs_f32(),
++        );
++        if !transient {
++            report_error(&mut e.context("FollowerLogTailer tail failed")).await;
++        }
++        delay
++    }
++
++    async fn cold_reload_after(
++        &mut self,
++        e: anyhow::Error,
++        tailed_ts: &mut RepeatableTimestamp,
++        backoff: &mut Backoff,
++    ) -> Duration {
++        tracing::warn!("[follower-tailer] tail at {tailed_ts} failed; cold-reloading: {e:#}");
++        let e = match self.cold_reload(*tailed_ts).await {
++            Ok(new_ts) => {
++                *tailed_ts = new_ts;
++                backoff.reset();
++                tracing::info!(
++                    "[follower-tailer] cold reload complete; resuming tail at {tailed_ts}"
++                );
++                return Duration::ZERO;
++            },
++            Err(e) => e,
++        };
++        let delay = backoff.fail(&mut self.runtime.rng());
++        report_error(&mut e.context("FollowerLogTailer cold reload failed")).await;
++        tracing::error!(
++            "[follower-tailer] cold reload failed (attempt {}); retrying in {:.1}s",
++            backoff.failures(),
++            delay.as_secs_f32(),
++        );
++        delay
 +    }
 +
 +    async fn postgres_reachable(&self) -> bool {
@@ -1085,7 +1112,7 @@ index 000000000..492a5afb6
 +    }
 +}
 diff --git a/crates/database/src/lib.rs b/crates/database/src/lib.rs
-index 566a086f9..6f6b5deed 100644
+index ce70fd64b..ed6b2c939 100644
 --- a/crates/database/src/lib.rs
 +++ b/crates/database/src/lib.rs
 @@ -17,6 +17,7 @@ mod database;
@@ -1241,30 +1268,22 @@ index 707ee3266..72f59a638 100644
                      {
                          // Table deletion.
 diff --git a/crates/database/src/table_summary.rs b/crates/database/src/table_summary.rs
-index b0a79cb8a..9abd87cef 100644
+index b0a79cb8a..a98e74994 100644
 --- a/crates/database/src/table_summary.rs
 +++ b/crates/database/src/table_summary.rs
-@@ -575,7 +575,19 @@ pub async fn bootstrap<RT: Runtime>(
+@@ -575,7 +575,11 @@ pub async fn bootstrap<RT: Runtime>(
          BootstrapKind::FromScratch => None,
          BootstrapKind::FromCheckpoint => TableSummarySnapshot::load(persistence.as_ref()).await?,
      };
-+    let stored_snapshot = if let Some((_, ts)) = &stored_snapshot
-+        && *ts < retention_validator.min_document_snapshot_ts().await?
-+    {
-+        tracing::warn!(
-+            "[concave] table summary checkpoint at {ts} fell out of document retention; \
-+             recomputing from the tables"
-+        );
-+        None
-+    } else {
-+        stored_snapshot
-+    };
++    let stored_snapshot =
++        crate::follower_tailer::checkpoint_in_retention(stored_snapshot, &*retention_validator)
++            .await?;
      let recent_ts = new_static_repeatable_recent(persistence.as_ref()).await?;
 +    let recent_ts = stored_snapshot.as_ref().map_or(target_ts, |_| recent_ts);
      let (table_mapping, _, index_registry, ..) =
          DatabaseSnapshot::<RT>::load_table_and_index_metadata(
              &RepeatablePersistence::new(
-@@ -632,7 +644,10 @@ pub async fn bootstrap<RT: Runtime>(
+@@ -632,7 +636,10 @@ pub async fn bootstrap<RT: Runtime>(
      futures::pin_mut!(transaction_stream);
  
      let mut num_added = 0;

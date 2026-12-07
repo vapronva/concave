@@ -1,5 +1,5 @@
 diff --git a/crates/application/src/cron_jobs/mod.rs b/crates/application/src/cron_jobs/mod.rs
-index 982a61b8e..2ee3078ad 100644
+index f92df536f..480d93ef4 100644
 --- a/crates/application/src/cron_jobs/mod.rs
 +++ b/crates/application/src/cron_jobs/mod.rs
 @@ -96,6 +96,7 @@ use crate::{
@@ -10,7 +10,7 @@ index 982a61b8e..2ee3078ad 100644
  
  const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
  const MAX_BACKOFF: Duration = Duration::from_secs(15);
-@@ -683,7 +684,8 @@ impl<RT: Runtime> CronJobContext<RT> {
+@@ -690,7 +691,8 @@ impl<RT: Runtime> CronJobContext<RT> {
                          context.clone(),
                          PermitTimeout::WaitIndefinitely,
                      )
@@ -72,56 +72,8 @@ index 000000000..1391162c1
 +        Ok(())
 +    }
 +}
-diff --git a/crates/application/src/lib.rs b/crates/application/src/lib.rs
-index 5e9e068ca..ac7a193d5 100644
---- a/crates/application/src/lib.rs
-+++ b/crates/application/src/lib.rs
-@@ -327,7 +327,6 @@ use model::{
-         types::UdfConfig,
-         UdfConfigModel,
-     },
--    usage_limits::UsageLimitsModel,
- };
- use node_executor::NodeActions;
- use parking_lot::{
-@@ -392,7 +391,6 @@ use usage_gauges_tracking_worker::UsageGaugesTrackingWorker;
- use usage_limits::{
-     UsageLimitNotifier,
-     UsageLimitRecorder,
--    UsageLimitWorker,
-     UsageMeter,
- };
- use usage_tracking::{
-@@ -865,26 +863,7 @@ impl<RT: Runtime> Application<RT> {
-         )
-         .await?;
- 
--        let usage_limit_configs = UsageLimitsModel::new(&mut tx)
--            .list()
--            .await?
--            .into_iter()
--            .map(|config| {
--                let id = config.id();
--                (id, config.into_value())
--            })
--            .collect();
--        usage_meter.refresh_configs(usage_limit_configs);
--        let usage_limit_worker = Arc::new(Mutex::new(Some(runtime.spawn(
--            "usage_limit_worker",
--            UsageLimitWorker::start(
--                runtime.clone(),
--                database.clone(),
--                Arc::new(log_manager_client.clone()),
--                usage_limit_notifier.clone(),
--                usage_meter.clone(),
--            ),
--        ))));
-+        let usage_limit_worker = Arc::new(Mutex::new(None));
- 
-         let function_log = FunctionExecutionLog::new(
-             runtime.clone(),
 diff --git a/crates/application/src/scheduled_jobs/mod.rs b/crates/application/src/scheduled_jobs/mod.rs
-index 33922824f..08fba08dd 100644
+index f3760e4db..9f5a66a2d 100644
 --- a/crates/application/src/scheduled_jobs/mod.rs
 +++ b/crates/application/src/scheduled_jobs/mod.rs
 @@ -126,6 +126,7 @@ use crate::{
@@ -132,7 +84,7 @@ index 33922824f..08fba08dd 100644
  
  pub(crate) const SCHEDULED_JOB_EXECUTED: &str = "scheduled_job_executed";
  pub(crate) const SCHEDULED_JOB_EXECUTING: &str = "scheduled_job_executing";
-@@ -992,7 +993,8 @@ impl<RT: Runtime> ScheduledJobContext<RT> {
+@@ -997,7 +998,8 @@ impl<RT: Runtime> ScheduledJobContext<RT> {
                          context.clone(),
                          PermitTimeout::WaitIndefinitely,
                      )
