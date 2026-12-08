@@ -88,6 +88,7 @@ funrun:
 
 ingress:
   ckic:
+    reverseProxy: stream_detached
     cors:
       api:
         originRegexp: ^https://app\.example\.com$

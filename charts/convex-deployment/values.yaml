@@ -148,6 +148,7 @@ dashboard:
 ingress:
   ckic:
     enabled: true
+    reverseProxy: ""
     cors:
       api: {}
       site: {}
