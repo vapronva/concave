@@ -1,44 +1,30 @@
 diff --git a/npm-packages/@convex-dev/design-system/src/Link.tsx b/npm-packages/@convex-dev/design-system/src/Link.tsx
-index 6c018be51..58d9cf3f6 100644
+index 6c018be51..fe87fd1f5 100644
 --- a/npm-packages/@convex-dev/design-system/src/Link.tsx
 +++ b/npm-packages/@convex-dev/design-system/src/Link.tsx
-@@ -19,7 +19,15 @@ export const Link = forwardRef<
-     }
-   >
- >(function Link(
--  { className, children, externalIcon, noUnderline = false, ...props },
-+  {
-+    className,
-+    children,
-+    externalIcon,
-+    noUnderline = false,
-+    target,
-+    rel,
-+    ...props
-+  },
+@@ -23,6 +23,7 @@ export const Link = forwardRef<
    ref,
  ) {
    const UILink = useContext(UIContext);
-@@ -35,6 +43,8 @@ export const Link = forwardRef<
-         className,
++  const { target, rel } = props;
+   return (
+     <UILink
+       className={cn(
+@@ -36,6 +37,7 @@ export const Link = forwardRef<
        )}
        ref={ref}
-+      target={target}
-+      rel={target === "_blank" ? (rel ?? "noopener noreferrer") : rel}
        {...props}
++      rel={target === "_blank" ? (rel ?? "noopener noreferrer") : rel}
      >
        {children}
+       {externalIcon && <ExternalLinkIcon className="size-3 shrink-0" />}
 diff --git a/npm-packages/dashboard-common/src/features/health/components/ChartForInsight.tsx b/npm-packages/dashboard-common/src/features/health/components/ChartForInsight.tsx
 new file mode 100644
-index 000000000..60edad354
+index 000000000..abb61a5c1
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/ChartForInsight.tsx
-@@ -0,0 +1,171 @@
-+import {
-+  useInsightsPeriod,
-+  Insight,
-+  utcHour,
-+} from "@common/features/health/lib/insights";
+@@ -0,0 +1,172 @@
++import { Insight, utcHour } from "@common/features/health/lib/insights";
 +import { formatBytes, formatNumberCompact } from "@common/lib/format";
 +import { ChartTooltip } from "@common/elements/ChartTooltip";
 +import {
@@ -54,10 +40,15 @@ index 000000000..60edad354
 +import { DeploymentTimes } from "@common/features/health/components/DeploymentTimes";
 +import { useDeploymentAuditLogs } from "@common/lib/useDeploymentAuditLog";
 +
-+export function ChartForInsight({ insight }: { insight: Insight }) {
++export function ChartForInsight({
++  insight,
++  from,
++}: {
++  insight: Insight;
++  from: string;
++}) {
 +  const name = seriesName(insight);
 +  const data = insight.details.hourlyCounts;
-+  const { from } = useInsightsPeriod();
 +  const auditLogs = useDeploymentAuditLogs(Date.parse(from), {
 +    actions: ["push_config", "push_config_with_components"],
 +  });
@@ -207,10 +198,10 @@ index 000000000..60edad354
 +}
 diff --git a/npm-packages/dashboard-common/src/features/health/components/EventsForInsight.tsx b/npm-packages/dashboard-common/src/features/health/components/EventsForInsight.tsx
 new file mode 100644
-index 000000000..8215fe17b
+index 000000000..c0fa5476f
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/EventsForInsight.tsx
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,251 @@
 +import { DeploymentInfoContext } from "@common/lib/deploymentContext";
 +import {
 +  Disclosure,
@@ -223,19 +214,34 @@ index 000000000..8215fe17b
 +  ChevronUpIcon,
 +  QuestionMarkCircledIcon,
 +} from "@radix-ui/react-icons";
-+import { Insight } from "@common/features/health/lib/insights";
++import {
++  Insight,
++  insightMeasure,
++  ReadCall,
++} from "@common/features/health/lib/insights";
 +import { Button } from "@ui/Button";
 +import { FunctionNameOption } from "@common/elements/FunctionNameOption";
 +import { Tooltip } from "@ui/Tooltip";
 +import { formatBytes, formatNumberCompact } from "@common/lib/format";
 +import { functionIdentifierValue } from "@common/lib/functions/generateFileTree";
-+import { ComponentId, useNents } from "@common/lib/useNents";
++import { ComponentId } from "@common/lib/useNents";
 +import { documentHref } from "@common/lib/utils";
-+import { cn } from "@ui/cn";
 +import { Link } from "@ui/Link";
 +import { useContext } from "react";
 +
-+export function EventsForInsight({ insight }: { insight: Insight }) {
++export function EventsForInsight({
++  insight,
++  componentId,
++}: {
++  insight: Insight;
++  componentId: ComponentId;
++}) {
++  const { deploymentsURI, captureMessage } = useContext(DeploymentInfoContext);
++  const measure = insightMeasure(insight);
++  const tableName =
++    measure.unit === "conflicts" ? measure.details.occTableName : undefined;
++  const isBytes = measure.unit === "bytes";
++  const unknown = <span className="text-content-secondary">Unknown</span>;
 +  return (
 +    <div className="flex flex-col gap-2 overflow-y-hidden">
 +      <div className="flex items-end justify-between">
@@ -252,343 +258,168 @@ index 000000000..8215fe17b
 +          Refreshes every 10 minutes.
 +        </span>
 +      </div>
-+      <InsightEvents insight={insight} />
++      <div className="scrollbar flex max-h-full w-full flex-col overflow-y-auto rounded-sm border">
++        <div className="sticky top-0 z-20 flex min-w-fit gap-2 border-b bg-background-secondary px-2 pt-2 pb-1 text-xs text-content-secondary">
++          <Header
++            width="w-36"
++            tip="The ID of the request that triggered this function call. Multiple function calls may have the same Request ID if they are part of the same request, or if a function was retried."
++          >
++            Request ID
++          </Header>
++          <Header
++            width="w-32"
++            tip="The unique ID of the function call that encountered this error."
++          >
++            Function Call ID
++          </Header>
++          <div className="flex w-40 items-center gap-1">
++            <div className="flex items-center gap-1">
++              Timestamp (UTC){" "}
++              <Tooltip tip="Events are sorted in reverse chronological order.">
++                <CaretDownIcon />
++              </Tooltip>
++            </div>
++          </div>
++          {measure.unit === "conflicts" ? (
++            <>
++              <Header
++                width="w-[16rem]"
++                tip="The ID of the document that caused the write conflict."
++              >
++                Conflicting Document ID
++              </Header>
++              <Header
++                width="w-60"
++                tip="The function that caused the write conflict."
++              >
++                Conflicting Function
++              </Header>
++              {insight.kind === "occRetried" ? (
++                <Header
++                  width="w-16"
++                  tip="The number of previous attempts before this one to call the function."
++                >
++                  Retry #
++                </Header>
++              ) : null}
++            </>
++          ) : (
++            <>
++              <Header
++                width="w-16"
++                tip="Whether the function call ultimately succeeded or failed."
++              >
++                Status
++              </Header>
++              <Header
++                width="w-60"
++                tip={`The number of ${measure.unit} read by the function during this call.`}
++              >
++                {isBytes ? "Bytes Read" : "Documents Read"}
++              </Header>
++            </>
++          )}
++        </div>
++        <div className="flex max-h-full grow flex-col">
++          {insight.details.recentEvents.map((event) => (
++            <div
++              key={`${event.id}:${event.timestamp}`}
++              className="flex min-w-fit animate-fadeInFromLoading gap-2 border-b p-2 text-xs last:border-b-0"
++            >
++              <div className="w-36">{event.request_id || unknown}</div>
++              <div className="w-32 truncate">{event.id}</div>
++              <div className="min-w-40">
++                {new Date(event.timestamp).toLocaleString(undefined, {
++                  timeZone: "UTC",
++                })}
++              </div>
++              {"calls" in event ? (
++                <>
++                  <div className="w-16">
++                    {event.success ? "Success" : "Failure"}
++                  </div>
++                  <EventReadAmount calls={event.calls} isBytes={isBytes} />
++                </>
++              ) : (
++                <>
++                  <div className="flex w-[16rem]">
++                    {event.occ_document_id && tableName ? (
++                      <Link
++                        href={documentHref({
++                          deploymentsURI,
++                          tableName,
++                          id: event.occ_document_id,
++                          componentId,
++                          captureMessage,
++                        })}
++                        target="_blank"
++                        externalIcon
++                      >
++                        {event.occ_document_id}
++                      </Link>
++                    ) : (
++                      unknown
++                    )}
++                  </div>
++                  <div className="w-60 truncate">
++                    {event.occ_write_source ? (
++                      <FunctionNameOption
++                        label={functionIdentifierValue(event.occ_write_source)}
++                        oneLine
++                      />
++                    ) : (
++                      unknown
++                    )}
++                  </div>
++                  {insight.kind === "occRetried" ? (
++                    <div className="w-16">{event.occ_retry_count}</div>
++                  ) : null}
++                </>
++              )}
++            </div>
++          ))}
++        </div>
++      </div>
 +    </div>
 +  );
 +}
 +
-+function InsightEvents({ insight }: { insight: Insight }) {
-+  switch (insight.kind) {
-+    case "occFailedPermanently":
-+    case "occRetried":
-+      return <OCCEvents insight={insight} />;
-+    case "bytesReadLimit":
-+    case "bytesReadThreshold":
-+      return <ReadEvents insight={insight} unit="bytes" />;
-+    case "documentsReadLimit":
-+    case "documentsReadThreshold":
-+      return <ReadEvents insight={insight} unit="documents" />;
-+    default: {
-+      insight satisfies never;
-+      return null;
-+    }
-+  }
-+}
-+
-+const eventTimestampColumn = {
-+  header: (
-+    <div className="flex items-center gap-1">
-+      Timestamp (UTC){" "}
-+      <Tooltip tip="Events are sorted in reverse chronological order.">
-+        <CaretDownIcon />
++function Header({
++  width,
++  tip,
++  children,
++}: {
++  width: string;
++  tip: string;
++  children: string;
++}) {
++  return (
++    <div className={`flex items-center gap-1 ${width}`}>
++      {children}
++      <Tooltip tip={tip}>
++        <QuestionMarkCircledIcon />
 +      </Tooltip>
 +    </div>
-+  ),
-+  className: "w-40",
-+  key: "timestamp",
-+  Column: EventTimestamp,
-+};
-+const eventFunctionCallColumn = {
-+  header: "Function Call ID",
-+  className: "w-32",
-+  key: "executionId",
-+  tooltip: "The unique ID of the function call that encountered this error.",
-+  Column: EventExecutionId,
-+};
-+const eventRequestIdColumn = {
-+  header: "Request ID",
-+  className: "w-36",
-+  key: "requestId",
-+  tooltip:
-+    "The ID of the request that triggered this function call. Multiple function calls may have the same Request ID if they are part of the same request, or if a function was retried.",
-+  Column: EventRequestId,
-+};
-+const eventOccWriteSourceColumn = {
-+  header: "Conflicting Function",
-+  className: "w-60",
-+  key: "occWriteSource",
-+  tooltip: "The function that caused the write conflict.",
-+  Column: EventOccWriteSource,
-+};
-+const eventOccDocumentIdColumn = {
-+  header: "Conflicting Document ID",
-+  className: "w-[16rem]",
-+  key: "occDocumentId",
-+  tooltip: "The ID of the document that caused the write conflict.",
-+  Column: EventOccDocumentId,
-+};
-+const eventStatusColumn = {
-+  header: "Status",
-+  className: "w-16",
-+  key: "status",
-+  tooltip: "Whether the function call ultimately succeeded or failed.",
-+  Column: EventStatus,
-+};
-+const eventOccRetryCountColumn = {
-+  header: "Retry #",
-+  className: "flex w-16 items-center gap-1",
-+  key: "occRetryCount",
-+  tooltip:
-+    "The number of previous attempts before this one to call the function.",
-+  Column: EventOccRetryCount,
-+};
-+const readAmountColumns = {
-+  bytes: {
-+    header: "Bytes Read",
-+    className: "w-60",
-+    key: "bytesRead",
-+    tooltip: "The number of bytes read by the function during this call.",
-+    Column: BytesEventReadAmount,
-+  },
-+  documents: {
-+    header: "Documents Read",
-+    className: "w-60",
-+    key: "documentsRead",
-+    tooltip: "The number of documents read by the function during this call.",
-+    Column: DocumentsEventReadAmount,
-+  },
-+};
-+
-+function ReadEvents({
-+  insight,
-+  unit,
-+}: {
-+  insight: Insight & {
-+    kind:
-+      | "bytesReadLimit"
-+      | "bytesReadThreshold"
-+      | "documentsReadLimit"
-+      | "documentsReadThreshold";
-+  };
-+  unit: "bytes" | "documents";
-+}) {
-+  const field = unit === "bytes" ? "bytes_read" : "documents_read";
-+  const events = insight.details.recentEvents.map((event) => ({
-+    timestamp: event.timestamp,
-+    id: event.id,
-+    requestId: event.request_id,
-+    totalCount: event.calls.reduce((sum, call) => sum + call[field], 0),
-+    events: event.calls.map((call) => ({
-+      tableName: call.table_name,
-+      count: call[field],
-+    })),
-+    success: event.success,
-+  }));
-+  return (
-+    <EventsTable
-+      events={events}
-+      insight={insight}
-+      columns={[
-+        eventRequestIdColumn,
-+        eventFunctionCallColumn,
-+        eventTimestampColumn,
-+        eventStatusColumn,
-+        readAmountColumns[unit],
-+      ]}
-+    />
 +  );
-+}
-+
-+function OCCEvents({
-+  insight,
-+}: {
-+  insight: Insight & { kind: "occFailedPermanently" | "occRetried" };
-+}) {
-+  const events = insight.details.recentEvents.map((event) => ({
-+    timestamp: event.timestamp,
-+    id: event.id,
-+    requestId: event.request_id,
-+    occDocumentId: event.occ_document_id,
-+    occWriteSource: event.occ_write_source,
-+    occRetryCount: event.occ_retry_count,
-+  }));
-+  return (
-+    <EventsTable
-+      events={events}
-+      insight={insight}
-+      columns={[
-+        eventRequestIdColumn,
-+        eventFunctionCallColumn,
-+        eventTimestampColumn,
-+        eventOccDocumentIdColumn,
-+        eventOccWriteSourceColumn,
-+        ...(insight.kind === "occRetried" ? [eventOccRetryCountColumn] : []),
-+      ]}
-+    />
-+  );
-+}
-+
-+function EventsTable<
-+  T extends { id: string; timestamp: string },
-+  I extends Insight,
-+>({
-+  events,
-+  insight,
-+  columns,
-+}: {
-+  events: T[];
-+  insight: I;
-+  columns: {
-+    header: React.ReactNode;
-+    className: string;
-+    key: string;
-+    tooltip?: string;
-+    Column: React.FC<{
-+      event: T;
-+      insight: I;
-+      componentId: ComponentId | undefined;
-+    }>;
-+  }[];
-+}) {
-+  const { nents } = useNents();
-+  const nentId = nents?.find(
-+    (nent) => nent.name !== null && nent.path === insight.componentPath,
-+  )?.id;
-+  return (
-+    <div className="scrollbar flex max-h-full w-full flex-col overflow-y-auto rounded-sm border">
-+      <div className="sticky top-0 z-20 flex min-w-fit gap-2 border-b bg-background-secondary px-2 pt-2 pb-1 text-xs text-content-secondary">
-+        {columns.map((col) => (
-+          <div
-+            key={col.key}
-+            className={cn("flex items-center gap-1", col.className)}
-+          >
-+            {col.header}
-+            {col.tooltip ? (
-+              <Tooltip tip={col.tooltip}>
-+                <QuestionMarkCircledIcon />
-+              </Tooltip>
-+            ) : null}
-+          </div>
-+        ))}
-+      </div>
-+      <div className="flex max-h-full grow flex-col">
-+        {events.map((event) => (
-+          <div
-+            key={`${event.id}:${event.timestamp}`}
-+            className="flex min-w-fit animate-fadeInFromLoading gap-2 border-b p-2 text-xs last:border-b-0"
-+          >
-+            {columns.map((col) => (
-+              <col.Column
-+                key={col.key}
-+                event={event}
-+                insight={insight}
-+                componentId={nentId}
-+              />
-+            ))}
-+          </div>
-+        ))}
-+      </div>
-+    </div>
-+  );
-+}
-+
-+function EventTimestamp({ event }: { event: { timestamp: string } }) {
-+  return (
-+    <div className="min-w-40">
-+      {new Date(event.timestamp).toLocaleString(undefined, { timeZone: "UTC" })}
-+    </div>
-+  );
-+}
-+
-+function EventExecutionId({ event }: { event: { id: string } }) {
-+  return <div className="w-32 truncate">{event.id}</div>;
-+}
-+
-+function EventRequestId({ event }: { event: { requestId: string } }) {
-+  return (
-+    <div className="w-36">
-+      {event.requestId || (
-+        <span className="text-content-secondary">Unknown</span>
-+      )}
-+    </div>
-+  );
-+}
-+
-+function EventOccDocumentId({
-+  insight,
-+  event,
-+  componentId,
-+}: {
-+  insight: Insight & {
-+    kind: "occFailedPermanently" | "occRetried";
-+  };
-+  event: { occDocumentId?: string };
-+  componentId: ComponentId | undefined;
-+}) {
-+  const { deploymentsURI, captureMessage } = useContext(DeploymentInfoContext);
-+  return (
-+    <div className="flex w-[16rem]">
-+      {event.occDocumentId && insight.details.occTableName ? (
-+        <Link
-+          href={documentHref({
-+            deploymentsURI,
-+            tableName: insight.details.occTableName,
-+            id: event.occDocumentId,
-+            componentId: componentId ?? null,
-+            captureMessage,
-+          })}
-+          target="_blank"
-+          externalIcon
-+        >
-+          {event.occDocumentId}
-+        </Link>
-+      ) : (
-+        <span className="text-content-secondary">Unknown</span>
-+      )}
-+    </div>
-+  );
-+}
-+
-+function EventOccWriteSource({
-+  event,
-+}: {
-+  event: { occWriteSource?: string };
-+}) {
-+  return (
-+    <div className="w-60 truncate">
-+      {event.occWriteSource ? (
-+        <FunctionNameOption
-+          label={functionIdentifierValue(event.occWriteSource)}
-+          oneLine
-+        />
-+      ) : (
-+        <span className="text-content-secondary">Unknown</span>
-+      )}
-+    </div>
-+  );
-+}
-+
-+function EventOccRetryCount({ event }: { event: { occRetryCount: number } }) {
-+  return <div className="w-16">{event.occRetryCount}</div>;
-+}
-+
-+type ReadAmountEvent = {
-+  totalCount: number;
-+  events: { tableName: string; count: number }[];
-+};
-+
-+function BytesEventReadAmount({ event }: { event: ReadAmountEvent }) {
-+  return <EventReadAmount event={event} format={formatBytes} />;
-+}
-+
-+function DocumentsEventReadAmount({ event }: { event: ReadAmountEvent }) {
-+  return <EventReadAmount event={event} format={formatNumberCompact} />;
 +}
 +
 +function EventReadAmount({
-+  event,
-+  format,
++  calls,
++  isBytes,
 +}: {
-+  event: ReadAmountEvent;
-+  format: (count: number) => string;
++  calls: ReadCall[];
++  isBytes: boolean;
 +}) {
++  const field = isBytes ? "bytes_read" : "documents_read";
++  const format = isBytes ? formatBytes : formatNumberCompact;
++  const total = calls.reduce((sum, call) => sum + call[field], 0);
 +  return (
 +    <div className="w-60">
 +      <Disclosure>
 +        {({ open }) => (
 +          <>
 +            <div className="flex items-center gap-1">
-+              <span className="min-w-17">{format(event.totalCount)}</span>
++              <span className="min-w-17">{format(total)}</span>
 +              <Tooltip tip="View breakdown" side="right" asChild>
 +                <DisclosureButton
 +                  as={Button}
@@ -604,13 +435,14 @@ index 000000000..8215fe17b
 +            </div>
 +            <DisclosurePanel>
 +              <ul className="mt-2 flex animate-fadeInFromLoading flex-col gap-1">
-+                {event.events.map((e, idx) => (
++                {calls.map((call, idx) => (
 +                  <li
 +                    key={idx}
 +                    className="list-inside list-decimal text-xs text-content-secondary"
 +                  >
-+                    <span className="font-semibold">{format(e.count)}</span>{" "}
-+                    from <span className="font-semibold">{e.tableName}</span>
++                    <span className="font-semibold">{format(call[field])}</span>{" "}
++                    from{" "}
++                    <span className="font-semibold">{call.table_name}</span>
 +                  </li>
 +                ))}
 +              </ul>
@@ -621,16 +453,12 @@ index 000000000..8215fe17b
 +    </div>
 +  );
 +}
-+
-+function EventStatus({ event }: { event: { success: boolean } }) {
-+  return <div className="w-16">{event.success ? "Success" : "Failure"}</div>;
-+}
 diff --git a/npm-packages/dashboard-common/src/features/health/components/HealthWithInsights.tsx b/npm-packages/dashboard-common/src/features/health/components/HealthWithInsights.tsx
 new file mode 100644
-index 000000000..95aad05f5
+index 000000000..b429dab85
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/HealthWithInsights.tsx
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,264 @@
 +import React, {
 +  useState,
 +  useMemo,
@@ -660,7 +488,10 @@ index 000000000..95aad05f5
 +  itemIdentifier,
 +  useModuleFunctions,
 +} from "@common/lib/functions/FunctionsProvider";
-+import { functionIdentifierFromValue } from "@common/lib/functions/generateFileTree";
++import {
++  functionIdentifierFromValue,
++  functionIdentifierValue,
++} from "@common/lib/functions/generateFileTree";
 +import { SmallInsightsSummary } from "./SmallInsightsSummary";
 +import { InsightsSummary } from "./InsightsSummary";
 +import { InsightSummaryBreakdown } from "./InsightsSummaryBreakdown";
@@ -687,13 +518,14 @@ index 000000000..95aad05f5
 +    view.startsWith("insight:") || view === "insights" ? view : "home";
 +  const moduleFunctions = useModuleFunctions();
 +  const functions = useMemo(
-+    () => moduleFunctions.map((value) => itemIdentifier(value)),
++    () => moduleFunctions.map(itemIdentifier),
 +    [moduleFunctions],
 +  );
 +  const [selectedFunctions, setSelectedFunctions] =
 +    useState<MultiSelectValue>("all");
-+  const state = useInsights();
-+  const { from } = useInsightsPeriod();
++  const period = useInsightsPeriod();
++  const state = useInsights(period);
++  const { from } = period;
 +  const selectedInsight =
 +    state.kind === "ready"
 +      ? (state.insights.find(
@@ -800,23 +632,28 @@ index 000000000..95aad05f5
 +}
 +
 +function InsightsWrapper({ children }: { children: React.ReactNode }) {
-+  const { state, selectedInsight, selectedFunctions, page } =
++  const { state, selectedInsight, selectedFunctions, page, from } =
 +    useContext(InsightsContext);
 +  const moduleFunctions = useModuleFunctions();
-+  const listState: InsightsState =
-+    state.kind === "ready" && selectedFunctions !== "all"
-+      ? {
-+          kind: "ready",
-+          insights: state.insights.filter((insight) =>
-+            moduleFunctions.some(
-+              (mf) =>
-+                mf.identifier === insight.functionId &&
-+                (mf.componentPath ?? null) === insight.componentPath &&
-+                selectedFunctions.includes(itemIdentifier(mf)),
-+            ),
-+          ),
-+        }
-+      : state;
++  const listState = useMemo<InsightsState>(() => {
++    if (state.kind !== "ready" || selectedFunctions === "all") return state;
++    const selected = new Set(selectedFunctions);
++    const visible = new Set(
++      moduleFunctions
++        .filter((mf) => selected.has(itemIdentifier(mf)))
++        .map((mf) =>
++          functionIdentifierValue(mf.identifier, mf.componentPath ?? undefined),
++        ),
++    );
++    return {
++      kind: "ready",
++      insights: state.insights.filter(({ functionId, componentPath }) =>
++        visible.has(
++          functionIdentifierValue(functionId, componentPath ?? undefined),
++        ),
++      ),
++    };
++  }, [state, selectedFunctions, moduleFunctions]);
 +  return (
 +    <div
 +      className={cn(
@@ -847,7 +684,7 @@ index 000000000..95aad05f5
 +            <InsightsSummary state={state} />
 +          </Sheet>
 +        ) : (
-+          <InsightSummaryBreakdown insight={selectedInsight} />
++          <InsightSummaryBreakdown insight={selectedInsight} from={from} />
 +        )}
 +      </div>
 +    </div>
@@ -995,10 +832,10 @@ index 000000000..af5676b7c
 +}
 diff --git a/npm-packages/dashboard-common/src/features/health/components/InsightsSummaryBreakdown.tsx b/npm-packages/dashboard-common/src/features/health/components/InsightsSummaryBreakdown.tsx
 new file mode 100644
-index 000000000..cde331c53
+index 000000000..17e1e1832
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/InsightsSummaryBreakdown.tsx
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,65 @@
 +import { Insight } from "@common/features/health/lib/insights";
 +import { Sheet } from "@ui/Sheet";
 +import { Loading } from "@ui/Loading";
@@ -1013,8 +850,10 @@ index 000000000..cde331c53
 +
 +export function InsightSummaryBreakdown({
 +  insight,
++  from,
 +}: {
 +  insight?: Insight | null;
++  from: string;
 +}) {
 +  const { nents } = useNents();
 +  const selectedNentId =
@@ -1057,8 +896,8 @@ index 000000000..cde331c53
 +      <div className="flex items-end justify-between gap-4">
 +        <ProblemForInsight insight={insight} explain />
 +      </div>
-+      <ChartForInsight insight={insight} />
-+      <EventsForInsight insight={insight} />
++      <ChartForInsight insight={insight} from={from} />
++      <EventsForInsight insight={insight} componentId={selectedNentId} />
 +    </Sheet>
 +  );
 +}
@@ -1149,15 +988,15 @@ index 000000000..0c7b9dd40
 +};
 diff --git a/npm-packages/dashboard-common/src/features/health/components/ProblemForInsight.tsx b/npm-packages/dashboard-common/src/features/health/components/ProblemForInsight.tsx
 new file mode 100644
-index 000000000..e1a90e05a
+index 000000000..14ac5a6c0
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/ProblemForInsight.tsx
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,191 @@
 +import {
 +  InfoCircledIcon,
 +  QuestionMarkCircledIcon,
 +} from "@radix-ui/react-icons";
-+import { Insight } from "@common/features/health/lib/insights";
++import { Insight, insightMeasure } from "@common/features/health/lib/insights";
 +import { Button } from "@ui/Button";
 +import { formatBytes, formatNumberCompact } from "@common/lib/format";
 +import { Link } from "@ui/Link";
@@ -1169,44 +1008,17 @@ index 000000000..e1a90e05a
 +  insight: Insight;
 +  explain?: boolean;
 +}) {
-+  switch (insight.kind) {
-+    case "bytesReadLimit":
-+    case "bytesReadThreshold":
-+      return (
-+        <ReadCountProblem
-+          kind="bytes"
-+          details={insight.details}
-+          explain={explain}
-+        />
-+      );
-+    case "documentsReadLimit":
-+    case "documentsReadThreshold":
-+      return (
-+        <ReadCountProblem
-+          kind="documents"
-+          details={insight.details}
-+          explain={explain}
-+        />
-+      );
-+    case "occFailedPermanently":
-+    case "occRetried":
-+      return <OCCProblem insight={insight} explain={explain} />;
-+    default: {
-+      insight satisfies never;
-+      return null;
-+    }
++  const measure = insightMeasure(insight);
++  if (measure.unit !== "conflicts") {
++    return (
++      <ReadCountProblem
++        kind={measure.unit}
++        details={measure.details}
++        explain={explain}
++      />
++    );
 +  }
-+}
-+
-+function OCCProblem({
-+  insight,
-+  explain,
-+}: {
-+  insight: Insight & {
-+    kind: "occFailedPermanently" | "occRetried";
-+  };
-+  explain: boolean;
-+}) {
++  const { details } = measure;
 +  const isFailed = insight.kind === "occFailedPermanently";
 +  return (
 +    <div className="flex flex-col items-start gap-1">
@@ -1215,10 +1027,8 @@ index 000000000..e1a90e05a
 +        {explain && (
 +          <>
 +            in table{" "}
-+            {insight.details.occTableName ? (
-+              <span className="font-semibold">
-+                {insight.details.occTableName}
-+              </span>
++            {details.occTableName ? (
++              <span className="font-semibold">{details.occTableName}</span>
 +            ) : (
 +              <span className="text-content-secondary">an unknown table</span>
 +            )}
@@ -1246,16 +1056,14 @@ index 000000000..e1a90e05a
 +      </span>
 +      {!explain && (
 +        <span className="max-w-full truncate text-left text-xs text-content-secondary">
-+          {formatNumberCompact(insight.details.occCalls)} time
-+          {insight.details.occCalls === 1 ? "" : "s"} in{" "}
-+          {!insight.details.occTableName ? (
++          {formatNumberCompact(details.occCalls)} time
++          {details.occCalls === 1 ? "" : "s"} in{" "}
++          {!details.occTableName ? (
 +            "an unknown table"
 +          ) : (
 +            <>
 +              table{" "}
-+              <span className="font-semibold">
-+                {insight.details.occTableName}
-+              </span>
++              <span className="font-semibold">{details.occTableName}</span>
 +            </>
 +          )}
 +        </span>
@@ -1377,10 +1185,10 @@ index 000000000..e1a90e05a
 +}
 diff --git a/npm-packages/dashboard-common/src/features/health/components/SmallInsightsSummary.tsx b/npm-packages/dashboard-common/src/features/health/components/SmallInsightsSummary.tsx
 new file mode 100644
-index 000000000..aeb1f0b7b
+index 000000000..77907b62c
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/components/SmallInsightsSummary.tsx
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,95 @@
 +import {
 +  InsightsState,
 +  insightsPeriodLabel,
@@ -1415,9 +1223,7 @@ index 000000000..aeb1f0b7b
 +  const criticalCount = insights.filter(
 +    (insight) => severityForInsightKind[insight.kind] === "error",
 +  ).length;
-+  const warningCount = insights.filter(
-+    (insight) => severityForInsightKind[insight.kind] === "warning",
-+  ).length;
++  const warningCount = insights.length - criticalCount;
 +  const closedDescription =
 +    state.kind === "loading" ? null : (
 +      <span className="flex animate-fadeInFromLoading items-center gap-3 text-xs text-content-secondary">
@@ -1525,15 +1331,16 @@ index 000000000..cb49b1e86
 +}
 diff --git a/npm-packages/dashboard-common/src/features/health/lib/insights.ts b/npm-packages/dashboard-common/src/features/health/lib/insights.ts
 new file mode 100644
-index 000000000..4c0b2d48f
+index 000000000..8cd000c4d
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/health/lib/insights.ts
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,270 @@
 +import { UrlObject } from "url";
 +import { useMemo } from "react";
 +import useSWR, { BareFetcher } from "swr";
 +import { deploymentAuthMiddleware } from "@common/lib/deploymentApi";
 +import { deploymentFetch } from "@common/lib/fetching";
++import { functionIdentifierValue } from "@common/lib/functions/generateFileTree";
 +import { useModuleFunctions } from "@common/lib/functions/FunctionsProvider";
 +
 +const HOUR_MS = 60 * 60 * 1000;
@@ -1548,6 +1355,7 @@ index 000000000..4c0b2d48f
 +  return {
 +    from: new Date(from).toISOString(),
 +    to: new Date(now).toISOString(),
++    padUntil: (Math.floor(now / HOUR_MS) + 1) * HOUR_MS,
 +  };
 +}
 +
@@ -1586,6 +1394,12 @@ index 000000000..4c0b2d48f
 +  }[];
 +};
 +
++export type ReadCall = {
++  table_name: string;
++  bytes_read: number;
++  documents_read: number;
++};
++
 +type ReadDetails = {
 +  count: number;
 +  limit: number;
@@ -1595,7 +1409,7 @@ index 000000000..4c0b2d48f
 +    timestamp: string;
 +    id: string;
 +    request_id: string;
-+    calls: { table_name: string; bytes_read: number; documents_read: number }[];
++    calls: ReadCall[];
 +    success: boolean;
 +  }[];
 +};
@@ -1618,6 +1432,22 @@ index 000000000..4c0b2d48f
 +  };
 +}[keyof InsightDetails];
 +
++export function insightMeasure(insight: Insight) {
++  switch (insight.kind) {
++    case "occRetried":
++    case "occFailedPermanently":
++      return { unit: "conflicts", details: insight.details } as const;
++    case "bytesReadLimit":
++    case "bytesReadThreshold":
++      return { unit: "bytes", details: insight.details } as const;
++    case "documentsReadLimit":
++    case "documentsReadThreshold":
++      return { unit: "documents", details: insight.details } as const;
++    default:
++      return insight satisfies never;
++  }
++}
++
 +export type InsightsState =
 +  | { kind: "loading" }
 +  | { kind: "notConfigured" }
@@ -1637,50 +1467,61 @@ index 000000000..4c0b2d48f
 +  return Object.hasOwn(insightOrder, kind);
 +}
 +
-+function padHourlyCounts(
-+  hourlyCounts: HourlyCount[],
-+  from: string,
-+  until: number,
-+) {
-+  const counts = new Map(hourlyCounts.map(({ hour, count }) => [hour, count]));
-+  const padded: HourlyCount[] = [];
-+  for (let ms = Date.parse(from); ms < until; ms += HOUR_MS) {
-+    const hour = utcHour(ms);
-+    padded.push({ hour, count: counts.get(hour) ?? 0 });
-+  }
-+  return padded;
-+}
-+
-+function parseInsight(
-+  [kind, functionId, componentPath, rawDetails]: string[],
++function parseInsights(
++  data: string[][],
++  moduleFunctions: ReturnType<typeof useModuleFunctions>,
 +  from: string,
 +  padUntil: number,
-+): Insight | null {
-+  if (!isInsightKind(kind)) {
-+    return null;
++) {
++  const available = new Set(
++    moduleFunctions.map(({ identifier, componentPath }) =>
++      functionIdentifierValue(identifier, componentPath ?? undefined),
++    ),
++  );
++  const hours: HourlyCount[] = [];
++  const index = new Map<string, number>();
++  for (let ms = Date.parse(from); ms < padUntil; ms += HOUR_MS) {
++    const hour = utcHour(ms);
++    index.set(hour, hours.length);
++    hours.push({ hour, count: 0 });
 +  }
-+  let details: Insight["details"];
-+  try {
-+    details = JSON.parse(rawDetails);
-+  } catch {
-+    return null;
++  const insights: Insight[] = [];
++  for (const [kind, functionId, path, rawDetails] of data) {
++    const componentPath = path === ROOT_COMPONENT_PATH ? null : path;
++    if (
++      !isInsightKind(kind) ||
++      !available.has(
++        functionIdentifierValue(functionId, componentPath ?? undefined),
++      )
++    ) {
++      continue;
++    }
++    let details: Insight["details"];
++    try {
++      details = JSON.parse(rawDetails);
++    } catch {
++      continue;
++    }
++    const padded = hours.slice();
++    for (const { hour, count } of details.hourlyCounts) {
++      const i = index.get(hour);
++      if (i !== undefined) padded[i] = { hour, count };
++    }
++    const recentEvents = details.recentEvents.filter(
++      (event, i, all) =>
++        all.findIndex(
++          (other) =>
++            other.id === event.id && other.timestamp === event.timestamp,
++        ) === i,
++    );
++    insights.push({
++      kind,
++      functionId,
++      componentPath,
++      details: { ...details, hourlyCounts: padded, recentEvents },
++    } as Insight);
 +  }
-+  return {
-+    kind,
-+    functionId,
-+    componentPath: componentPath === ROOT_COMPONENT_PATH ? null : componentPath,
-+    details: {
-+      ...details,
-+      hourlyCounts: padHourlyCounts(details.hourlyCounts, from, padUntil),
-+      recentEvents: details.recentEvents.filter(
-+        (event, i, all) =>
-+          all.findIndex(
-+            (other) =>
-+              other.id === event.id && other.timestamp === event.timestamp,
-+          ) === i,
-+      ),
-+    },
-+  } as Insight;
++  return insights.sort((a, b) => insightOrder[a.kind] - insightOrder[b.kind]);
 +}
 +
 +function isInsightsNotConfiguredError(error: unknown): boolean {
@@ -1712,8 +1553,11 @@ index 000000000..4c0b2d48f
 +  }
 +};
 +
-+export function useInsights(): InsightsState {
-+  const { from, to } = useInsightsPeriod();
++export function useInsights({
++  from,
++  to,
++  padUntil,
++}: ReturnType<typeof useInsightsPeriod>): InsightsState {
 +  const query = new URLSearchParams({
 +    from: from.split("T")[0],
 +    to: to.split("T")[0],
@@ -1729,7 +1573,6 @@ index 000000000..4c0b2d48f
 +    },
 +  );
 +  const moduleFunctions = useModuleFunctions();
-+  const padUntil = Math.ceil(Date.now() / HOUR_MS) * HOUR_MS;
 +  return useMemo(() => {
 +    if (error) {
 +      return { kind: "error" };
@@ -1742,16 +1585,7 @@ index 000000000..4c0b2d48f
 +    }
 +    return {
 +      kind: "ready",
-+      insights: data
-+        .flatMap((row) => parseInsight(row, from, padUntil) ?? [])
-+        .filter((insight) =>
-+          moduleFunctions.some(
-+            (mf) =>
-+              mf.identifier === insight.functionId &&
-+              (mf.componentPath ?? null) === insight.componentPath,
-+          ),
-+        )
-+        .sort((a, b) => insightOrder[a.kind] - insightOrder[b.kind]),
++      insights: parseInsights(data, moduleFunctions, from, padUntil),
 +    };
 +  }, [data, error, from, padUntil, moduleFunctions]);
 +}
@@ -1923,10 +1757,10 @@ index 000000000..5e9a866fe
 +}
 diff --git a/npm-packages/dashboard-common/src/features/settings/components/backups/SnapshotImport.tsx b/npm-packages/dashboard-common/src/features/settings/components/backups/SnapshotImport.tsx
 new file mode 100644
-index 000000000..007181a88
+index 000000000..ad0cd7a24
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/features/settings/components/backups/SnapshotImport.tsx
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,387 @@
 +import {
 +  CheckCircledIcon,
 +  CheckIcon,
@@ -1943,14 +1777,11 @@ index 000000000..007181a88
 +import { useQuery } from "convex/react";
 +import { useRef, useState } from "react";
 +import udfs from "@common/udfs";
-+import { Doc, Id } from "system-udfs/convex/_generated/dataModel";
++import { Doc } from "system-udfs/convex/_generated/dataModel";
 +import { formatDistanceStrict } from "date-fns";
 +import { Link } from "@ui/Link";
-+import { snapshotImportFormat } from "system-udfs/convex/tableDefs/snapshotImport";
-+import { Infer } from "convex/values";
 +import {
-+  useCancelImport,
-+  useConfirmImport,
++  useImportAction,
 +  useUploadSnapshotImport,
 +} from "@common/lib/snapshotApi";
 +import {
@@ -1960,57 +1791,41 @@ index 000000000..007181a88
 +} from "@headlessui/react";
 +import { PuzzlePieceIcon } from "@common/elements/icons";
 +
-+function ConfirmImportButton({
++function ImportButton({
 +  snapshotImport,
++  action,
 +}: {
 +  snapshotImport: Doc<"_snapshot_imports">;
++  action: "Confirm" | "Cancel";
 +}) {
 +  const [showDialog, setShowDialog] = useState(false);
-+  const confirmImport = useConfirmImport();
++  const submit = useImportAction(action);
++  const variant = action === "Confirm" ? "primary" : "danger";
 +  return (
 +    <>
 +      {showDialog && (
 +        <ConfirmationDialog
 +          confirmText="Confirm"
-+          dialogTitle="Confirm import"
-+          variant="primary"
++          dialogTitle={`${action} import`}
++          variant={variant}
 +          dialogBody={
-+            <div>
-+              <div>Are you sure you want to perform the following import?</div>
-+              <ImportSummary
-+                snapshotImportCheckpoints={snapshotImport.checkpoints}
-+              />
-+            </div>
++            action === "Confirm" ? (
++              <div>
++                <div>
++                  Are you sure you want to perform the following import?
++                </div>
++                <ImportSummary checkpoints={snapshotImport.checkpoints} />
++              </div>
++            ) : (
++              "Are you sure you want to cancel this import?"
++            )
 +          }
-+          onConfirm={() => confirmImport(snapshotImport._id)}
++          onConfirm={() => submit(snapshotImport._id)}
 +          onClose={() => setShowDialog(false)}
 +        />
 +      )}
-+      <Button onClick={() => setShowDialog(true)}>Confirm</Button>
-+    </>
-+  );
-+}
-+
-+function CancelImportButton({
-+  importId,
-+}: {
-+  importId: Id<"_snapshot_imports">;
-+}) {
-+  const [showDialog, setShowDialog] = useState(false);
-+  const cancelImport = useCancelImport();
-+  return (
-+    <>
-+      {showDialog && (
-+        <ConfirmationDialog
-+          confirmText="Confirm"
-+          dialogTitle="Cancel import"
-+          dialogBody="Are you sure you want to cancel this import?"
-+          onConfirm={() => cancelImport(importId)}
-+          onClose={() => setShowDialog(false)}
-+        />
-+      )}
-+      <Button variant="danger" onClick={() => setShowDialog(true)}>
-+        Cancel
++      <Button variant={variant} onClick={() => setShowDialog(true)}>
++        {action}
 +      </Button>
 +    </>
 +  );
@@ -2038,15 +1853,15 @@ index 000000000..007181a88
 +            </div>
 +          )}
 +          <div className="flex gap-2">
-+            <ConfirmImportButton snapshotImport={snapshotImport} />
-+            <CancelImportButton importId={snapshotImport._id} />
++            <ImportButton action="Confirm" snapshotImport={snapshotImport} />
++            <ImportButton action="Cancel" snapshotImport={snapshotImport} />
 +          </div>
 +        </div>
 +      );
 +    case "in_progress":
 +      return (
 +        <div>
-+          <CancelImportButton importId={snapshotImport._id} />
++          <ImportButton action="Cancel" snapshotImport={snapshotImport} />
 +          <div className="flex flex-col">
 +            {snapshotImport.state.checkpoint_messages.map((message, index) => (
 +              <div
@@ -2102,15 +1917,12 @@ index 000000000..007181a88
 +  switch (snapshotImportState) {
 +    case "uploaded":
 +    case "waiting_for_confirmation":
-+      return (
-+        <span className="size-fit rounded-sm bg-blue-100 p-1 text-center text-xs text-blue-900 dark:bg-blue-900 dark:text-blue-100">
-+          pending confirmation
-+        </span>
-+      );
 +    case "in_progress":
 +      return (
 +        <span className="size-fit rounded-sm bg-blue-100 p-1 text-center text-xs text-blue-900 dark:bg-blue-900 dark:text-blue-100">
-+          in progress
++          {snapshotImportState === "in_progress"
++            ? "in progress"
++            : "pending confirmation"}
 +        </span>
 +      );
 +    case "completed":
@@ -2132,53 +1944,29 @@ index 000000000..007181a88
 +  }
 +}
 +
-+function snapshotImportFormatToText(
-+  format: Infer<typeof snapshotImportFormat>,
-+) {
-+  switch (format.format) {
-+    case "csv":
-+      return "CSV";
-+    case "jsonl":
-+      return "JSONL";
-+    case "json_array":
-+      return "JSON";
-+    case "zip":
-+      return "ZIP";
-+    default: {
-+      format satisfies never;
-+      return "";
-+    }
-+  }
-+}
++const formatNames = {
++  csv: "CSV",
++  jsonl: "JSONL",
++  json_array: "JSON",
++  zip: "ZIP",
++};
 +
 +function ImportSummary({
-+  snapshotImportCheckpoints,
++  checkpoints,
 +}: {
-+  snapshotImportCheckpoints:
-+    | Doc<"_snapshot_imports">["checkpoints"]
-+    | null
-+    | undefined;
++  checkpoints: Doc<"_snapshot_imports">["checkpoints"];
 +}) {
-+  if (
-+    snapshotImportCheckpoints === null ||
-+    snapshotImportCheckpoints === undefined
-+  ) {
-+    return null;
++  if (!checkpoints) return null;
++  const checkpointsByComponent = new Map<
++    string | undefined,
++    typeof checkpoints
++  >();
++  for (const checkpoint of checkpoints) {
++    const path = checkpoint.component_path ?? undefined;
++    const group = checkpointsByComponent.get(path);
++    if (group) group.push(checkpoint);
++    else checkpointsByComponent.set(path, [checkpoint]);
 +  }
-+  const checkpointsByComponent = snapshotImportCheckpoints.reduce(
-+    (acc, checkpoint) => {
-+      const componentPath = checkpoint.component_path ?? undefined;
-+      if (!acc.has(componentPath)) {
-+        acc.set(componentPath, []);
-+      }
-+      acc.get(componentPath)?.push(checkpoint);
-+      return acc;
-+    },
-+    new Map<
-+      string | undefined,
-+      NonNullable<Doc<"_snapshot_imports">["checkpoints"]>
-+    >(),
-+  );
 +  return (
 +    <div className="flex flex-col gap-4">
 +      {Array.from(checkpointsByComponent.entries()).map(
@@ -2255,7 +2043,7 @@ index 000000000..007181a88
 +                snapshotImportState={snapshotImport.state.state}
 +              />
 +              <div className="flex flex-wrap items-center gap-1">
-+                {`Imported a snapshot from a ${snapshotImportFormatToText(snapshotImport.format)} file.`}
++                {`Imported a snapshot from a ${formatNames[snapshotImport.format.format]} file.`}
 +              </div>
 +            </div>
 +            <div className="flex items-center gap-2">
@@ -2279,9 +2067,7 @@ index 000000000..007181a88
 +          <DisclosurePanel>
 +            <div className="mt-2 flex flex-col gap-2">
 +              <ImportStateBody snapshotImport={snapshotImport} />
-+              <ImportSummary
-+                snapshotImportCheckpoints={snapshotImport.checkpoints}
-+              />
++              <ImportSummary checkpoints={snapshotImport.checkpoints} />
 +            </div>
 +          </DisclosurePanel>
 +        </>
@@ -2383,7 +2169,7 @@ index 000000000..1476c354a
 +  );
 +}
 diff --git a/npm-packages/dashboard-common/src/layouts/SettingsSidebar.tsx b/npm-packages/dashboard-common/src/layouts/SettingsSidebar.tsx
-index 28ae40fc5..2d5875595 100644
+index 28ae40fc5..5bd071c8f 100644
 --- a/npm-packages/dashboard-common/src/layouts/SettingsSidebar.tsx
 +++ b/npm-packages/dashboard-common/src/layouts/SettingsSidebar.tsx
 @@ -159,6 +159,7 @@ export function SettingsSidebar({
@@ -2394,23 +2180,20 @@ index 28ae40fc5..2d5875595 100644
  
    let pages = DEPLOYMENT_SETTINGS_PAGES;
  
-@@ -166,7 +167,9 @@ function useAllowedPages() {
+@@ -166,6 +167,7 @@ function useAllowedPages() {
      pages = pages.filter((d) => d !== "components");
    }
  
--  pages = pages.filter((d) => d !== "snapshots");
-+  pages = pages.filter((d) =>
-+    isSelfHosted ? d !== "backups" : d !== "snapshots",
-+  );
++  if (isSelfHosted) return pages.filter((d) => d !== "backups");
+   pages = pages.filter((d) => d !== "snapshots");
  
    return pages;
- }
 diff --git a/npm-packages/dashboard-common/src/lib/snapshotApi.ts b/npm-packages/dashboard-common/src/lib/snapshotApi.ts
 new file mode 100644
-index 000000000..44b11725a
+index 000000000..970b7be17
 --- /dev/null
 +++ b/npm-packages/dashboard-common/src/lib/snapshotApi.ts
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,192 @@
 +import { useCallback, useContext } from "react";
 +import { Id } from "system-udfs/convex/_generated/dataModel";
 +import {
@@ -2581,37 +2364,26 @@ index 000000000..44b11725a
 +  );
 +}
 +
-+export function useCancelImport() {
-+  const checkedFetch = useCheckedDeploymentFetch();
-+  return useCallback(
-+    async (id: Id<"_snapshot_imports">) => {
-+      const res = await checkedFetch("/api/cancel_import", {
-+        method: "POST",
-+        headers: { "Content-Type": "application/json" },
-+        body: JSON.stringify({ importId: id }),
-+      });
-+      if (!res) {
-+        throw new Error("import not cancelled");
-+      }
-+    },
-+    [checkedFetch],
-+  );
-+}
-+
-+export function useConfirmImport() {
++export function useImportAction(action: "Cancel" | "Confirm") {
 +  const checkedFetch = useCheckedDeploymentFetch();
 +  return useCallback(
 +    async (importId: Id<"_snapshot_imports">) => {
-+      const res = await checkedFetch("/api/perform_import", {
-+        method: "POST",
-+        headers: { "Content-Type": "application/json" },
-+        body: JSON.stringify({ importId }),
-+      });
++      const isCancel = action === "Cancel";
++      const res = await checkedFetch(
++        isCancel ? "/api/cancel_import" : "/api/perform_import",
++        {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ importId }),
++        },
++      );
 +      if (!res) {
-+        throw new Error("import not confirmed");
++        throw new Error(
++          isCancel ? "import not cancelled" : "import not confirmed",
++        );
 +      }
 +    },
-+    [checkedFetch],
++    [checkedFetch, action],
 +  );
 +}
 diff --git a/npm-packages/dashboard-self-hosted/src/pages/index.tsx b/npm-packages/dashboard-self-hosted/src/pages/index.tsx

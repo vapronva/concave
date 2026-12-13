@@ -43,7 +43,7 @@ index dfe80d124..3fdf03bd1 100644
      }
  }
 diff --git a/crates/local_backend/src/lib.rs b/crates/local_backend/src/lib.rs
-index 322609819..6d05a5192 100644
+index 270dfb2d3..921fe6b0a 100644
 --- a/crates/local_backend/src/lib.rs
 +++ b/crates/local_backend/src/lib.rs
 @@ -18,7 +18,6 @@ use ::usage_limits::NoopUsageLimitNotifier;
@@ -131,16 +131,15 @@ index 322609819..6d05a5192 100644
      initialize_application_system_tables(&database).await?;
      let application_storage = Application::initialize_storage(
          runtime.clone(),
-@@ -247,6 +235,8 @@ pub async fn make_app(
+@@ -247,6 +235,7 @@ pub async fn make_app(
              database.clone(),
              fetch_client.clone(),
          )?);
-+    let function_runner =
-+        crate::leadership::with_funrun(function_runner, &config, &database, runtime.clone())?;
++    let function_runner = leadership::with_funrun(function_runner, &config, &database, &runtime)?;
  
      let application = Application::new(
          runtime.clone(),
-@@ -268,7 +258,7 @@ pub async fn make_app(
+@@ -268,7 +257,7 @@ pub async fn make_app(
          segment_metadata_fetcher,
          persistence,
          node_actions,
@@ -149,7 +148,7 @@ index 322609819..6d05a5192 100644
          Arc::new(ApplicationAuth::new(
              key_broker.clone(),
              Arc::new(NullAccessTokenAuth),
-@@ -307,6 +297,7 @@ pub async fn make_app(
+@@ -308,6 +297,7 @@ pub async fn make_app(
          origin,
          site_origin: config.convex_site_url()?,
          instance_name,
@@ -287,7 +286,7 @@ index 5236cfec9..19ecf2312 100644
          }
      }
 diff --git a/crates/local_backend/src/node_action_callbacks.rs b/crates/local_backend/src/node_action_callbacks.rs
-index 1b0b4d2a6..b747adad7 100644
+index 96c1a9755..907a55368 100644
 --- a/crates/local_backend/src/node_action_callbacks.rs
 +++ b/crates/local_backend/src/node_action_callbacks.rs
 @@ -90,10 +90,14 @@ use crate::{
@@ -305,7 +304,7 @@ index 1b0b4d2a6..b747adad7 100644
      pub reference: Option<String>,
      pub function_handle: Option<String>,
      pub args: UdfArgsJson,
-@@ -185,9 +189,10 @@ pub async fn internal_query_post(
+@@ -207,9 +211,10 @@ pub async fn internal_query_post(
  ) -> Result<impl IntoResponse, HttpResponseError> {
      let path = st
          .application
@@ -317,7 +316,7 @@ index 1b0b4d2a6..b747adad7 100644
              req.path,
              req.reference,
              req.function_handle,
-@@ -244,9 +249,10 @@ pub async fn internal_mutation_post(
+@@ -266,9 +271,10 @@ pub async fn internal_mutation_post(
          .transpose()?;
      let path = st
          .application
@@ -329,7 +328,7 @@ index 1b0b4d2a6..b747adad7 100644
              req.path,
              req.reference,
              req.function_handle,
-@@ -303,9 +309,10 @@ pub async fn internal_action_post(
+@@ -325,9 +331,10 @@ pub async fn internal_action_post(
  ) -> Result<impl IntoResponse, HttpResponseError> {
      let path = st
          .application
@@ -341,7 +340,7 @@ index 1b0b4d2a6..b747adad7 100644
              req.path,
              req.reference,
              req.function_handle,
-@@ -349,6 +356,7 @@ pub struct ScheduleJobRequest {
+@@ -371,6 +378,7 @@ pub struct ScheduleJobRequest {
      reference: Option<String>,
      function_handle: Option<String>,
      udf_path: Option<String>,
@@ -349,7 +348,7 @@ index 1b0b4d2a6..b747adad7 100644
      udf_args: UdfArgsJson,
      scheduled_ts: f64,
  }
-@@ -374,9 +382,10 @@ pub async fn schedule_job(
+@@ -396,9 +404,10 @@ pub async fn schedule_job(
      // User might have entered an invalid path, so this is a developer error.
      let path = st
          .application
@@ -361,7 +360,7 @@ index 1b0b4d2a6..b747adad7 100644
              req.udf_path,
              req.reference,
              req.function_handle,
-@@ -432,6 +441,7 @@ pub async fn cancel_developer_job(
+@@ -454,6 +463,7 @@ pub async fn cancel_developer_job(
  #[serde(rename_all = "camelCase")]
  pub struct CreateFunctionHandleRequest {
      udf_path: Option<String>,
@@ -369,7 +368,7 @@ index 1b0b4d2a6..b747adad7 100644
      reference: Option<String>,
  }
  
-@@ -451,9 +461,10 @@ pub async fn create_function_handle(
+@@ -473,9 +483,10 @@ pub async fn create_function_handle(
  ) -> Result<impl IntoResponse, HttpResponseError> {
      let path = st
          .application
@@ -381,24 +380,21 @@ index 1b0b4d2a6..b747adad7 100644
              req.udf_path,
              req.reference,
              None,
-@@ -713,7 +724,10 @@ where
+@@ -734,7 +745,7 @@ where
          // Validate the auth token based on when the action token was issued. This
          // prevents errors due to auth token expiring in the middle of long action.
          let (issue_time, component_id) = check_actions_token(&st, &parts.headers).await?;
 -        let identity = st.application.authenticate(token, issue_time).await?;
-+        let identity = match (token, funrun::deferred_auth_error(&parts.headers)?) {
-+            (AuthenticationToken::None, Some(error)) => Identity::Unknown(Some(error)),
-+            (token, _) => st.application.authenticate(token, issue_time).await?,
-+        };
++        let identity = funrun::action_identity(&st, token, issue_time, &parts.headers).await?;
          st.application
              .validate_component_id(identity.clone(), component_id)
              .await?;
 diff --git a/crates/local_backend/src/node_action_callbacks/funrun.rs b/crates/local_backend/src/node_action_callbacks/funrun.rs
 new file mode 100644
-index 000000000..4b10022d5
+index 000000000..cea44edd5
 --- /dev/null
 +++ b/crates/local_backend/src/node_action_callbacks/funrun.rs
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,262 @@
 +use application::Application;
 +use axum::{
 +    body::Bytes,
@@ -426,13 +422,25 @@ index 000000000..4b10022d5
 +
 +use super::*;
 +
-+pub(super) fn deferred_auth_error(headers: &HeaderMap) -> anyhow::Result<Option<ErrorMetadata>> {
++fn deferred_auth_error(headers: &HeaderMap) -> anyhow::Result<Option<ErrorMetadata>> {
 +    let Some(value) = headers.get(CONVEX_DEFERRED_AUTH_ERROR_HEADER) else {
 +        return Ok(None);
 +    };
 +    let decoded = base64::decode(value.as_bytes())?;
 +    let (short_msg, msg): (String, String) = serde_json::from_slice(&decoded)?;
 +    Ok(Some(ErrorMetadata::unauthenticated(short_msg, msg)))
++}
++
++pub(super) async fn action_identity(
++    st: &LocalAppState,
++    token: AuthenticationToken,
++    issue_time: SystemTime,
++    headers: &HeaderMap,
++) -> anyhow::Result<Identity> {
++    match (token, deferred_auth_error(headers)?) {
++        (AuthenticationToken::None, Some(error)) => Ok(Identity::Unknown(Some(error))),
++        (token, _) => st.application.authenticate(token, issue_time).await,
++    }
 +}
 +
 +pub(super) trait CallbackFunctionPath {
@@ -486,13 +494,6 @@ index 000000000..4b10022d5
 +    }
 +}
 +
-+#[derive(Serialize)]
-+#[serde(rename_all = "camelCase")]
-+struct StorageGetFileEntryResponse {
-+    component_path: String,
-+    entry_proto: Vec<u8>,
-+}
-+
 +async fn storage_get_file_entry(
 +    MtState(st): MtState<LocalAppState>,
 +    ExtractActionIdentity {
@@ -515,19 +516,6 @@ index 000000000..4b10022d5
 +            }
 +        });
 +    Ok(Json(entry))
-+}
-+
-+#[derive(Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+struct StorageStoreFileEntryRequest {
-+    entry_proto: Vec<u8>,
-+}
-+
-+#[derive(Serialize)]
-+#[serde(rename_all = "camelCase")]
-+struct StorageStoreFileEntryResponse {
-+    component_path: String,
-+    document_id: String,
 +}
 +
 +async fn storage_store_file_entry(
@@ -561,19 +549,6 @@ index 000000000..4b10022d5
 +        component_path: String::from(component_path),
 +        document_id: document_id.to_string(),
 +    }))
-+}
-+
-+#[derive(Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+struct LookupFunctionHandleRequest {
-+    handle: String,
-+}
-+
-+#[derive(Serialize)]
-+#[serde(rename_all = "camelCase")]
-+struct LookupFunctionHandleResponse {
-+    component: String,
-+    udf_path: String,
 +}
 +
 +async fn lookup_function_handle(

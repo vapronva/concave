@@ -1,9 +1,9 @@
 diff --git a/crates/local_backend/src/usage_forwarder.rs b/crates/local_backend/src/usage_forwarder.rs
 new file mode 100644
-index 000000000..057501433
+index 000000000..6024b1376
 --- /dev/null
 +++ b/crates/local_backend/src/usage_forwarder.rs
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,488 @@
 +use std::{
 +    sync::{
 +        atomic::{
@@ -74,7 +74,7 @@ index 000000000..057501433
 +        || matches!(event, UsageEvent::InsightReadLimit { .. })
 +}
 +
-+fn insight_events(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
++fn insight_events(events: Vec<UsageEvent>, timestamp: i64) -> Batch {
 +    let call = events.iter().find_map(|event| match event {
 +        UsageEvent::FunctionCall { fields } => Some(fields),
 +        _ => None,
@@ -86,13 +86,13 @@ index 000000000..057501433
 +    events
 +        .into_iter()
 +        .filter(is_insight)
-+        .map(|mut event| {
++        .filter_map(|mut event| {
 +            if let (UsageEvent::InsightReadLimit { component_path, .. }, Some(caller_component)) =
 +                (&mut event, &caller_component)
 +            {
 +                component_path.clone_from(caller_component);
 +            }
-+            event
++            stamp(event, timestamp)
 +        })
 +        .collect()
 +}
@@ -134,16 +134,20 @@ index 000000000..057501433
 +        .filter(|t| !t.is_empty())
 +}
 +
-+pub fn usage_event_logger_from_env(
-+    deployment: String,
-+) -> anyhow::Result<Arc<dyn UsageEventLogger>> {
-+    let Some(raw) = std::env::var("CONVEX_USAGE_SINK_URL")
++fn usage_sink_url() -> anyhow::Result<Option<reqwest::Url>> {
++    std::env::var("CONVEX_USAGE_SINK_URL")
 +        .ok()
 +        .filter(|u| !u.is_empty())
-+    else {
++        .map(|raw| reqwest::Url::parse(&raw).context("CONVEX_USAGE_SINK_URL is not a URL"))
++        .transpose()
++}
++
++pub(crate) fn usage_event_logger_from_env(
++    deployment: String,
++) -> anyhow::Result<Arc<dyn UsageEventLogger>> {
++    let Some(url) = usage_sink_url()? else {
 +        return Ok(Arc::new(NoOpUsageEventLogger));
 +    };
-+    let url = reqwest::Url::parse(&raw).context("CONVEX_USAGE_SINK_URL is not a URL")?;
 +    let token = usage_sink_token();
 +    if token.is_none() {
 +        tracing::warn!(
@@ -274,11 +278,7 @@ index 000000000..057501433
 +#[async_trait]
 +impl UsageEventLogger for HttpUsageForwarder {
 +    async fn record_async(&self, events: Vec<UsageEvent>) {
-+        let timestamp = now_millis();
-+        let events: Batch = insight_events(events)
-+            .into_iter()
-+            .filter_map(|event| stamp(event, timestamp))
-+            .collect();
++        let events = insight_events(events, now_millis());
 +        if events.is_empty() {
 +            return;
 +        }
@@ -314,16 +314,12 @@ index 000000000..057501433
 +}
 +
 +impl InsightsProxy {
-+    pub fn from_env() -> anyhow::Result<Option<Self>> {
-+        let Some(base_url) = std::env::var("CONVEX_USAGE_SINK_URL")
-+            .ok()
-+            .filter(|u| !u.is_empty())
-+        else {
++    pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
++        let Some(base_url) = usage_sink_url()? else {
 +            return Ok(None);
 +        };
 +        Ok(Some(Self {
-+            base_url: reqwest::Url::parse(&base_url)
-+                .context("CONVEX_USAGE_SINK_URL is not a URL")?,
++            base_url,
 +            token: usage_sink_token(),
 +            client: Client::builder()
 +                .timeout(Duration::from_secs(15))
@@ -333,7 +329,7 @@ index 000000000..057501433
 +    }
 +}
 +
-+pub async fn insights_query(
++pub(crate) async fn insights_query(
 +    MtState(st): MtState<LocalAppState>,
 +    ExtractIdentity(identity): ExtractIdentity,
 +    RawQuery(query): RawQuery,

@@ -1,10 +1,25 @@
 diff --git a/crates/common/src/http/concave.rs b/crates/common/src/http/concave.rs
 new file mode 100644
-index 000000000..57c47c870
+index 000000000..ed260dfa7
 --- /dev/null
 +++ b/crates/common/src/http/concave.rs
-@@ -0,0 +1,50 @@
-+use axum::Router;
+@@ -0,0 +1,119 @@
++use axum::{
++    body::Body,
++    extract::Request,
++    middleware::Next,
++    response::{
++        IntoResponse,
++        Response,
++    },
++    Router,
++};
++use http::StatusCode;
++use serde::{
++    Deserialize,
++    Serialize,
++};
++use tower_http::limit::RequestBodyLimitLayer;
 +
 +use super::ConvexHttpService;
 +use crate::execution_context::ExecutionContext;
@@ -13,6 +28,40 @@ index 000000000..57c47c870
 +pub const CONVEX_ACTION_FUNCTION_NAME_HEADER: &str = "Convex-Action-Function-Name";
 +pub const CONVEX_DEFERRED_AUTH_ERROR_HEADER: &str = "Convex-Deferred-Auth-Error";
 +pub const FUNRUN_CALLBACK_PREFIX: &str = "/instance/funrun";
++const HTTP_ACTION_REQUEST_BODY_LIMIT: usize = 20 << 20;
++
++#[derive(Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct StorageGetFileEntryResponse {
++    pub component_path: String,
++    pub entry_proto: Vec<u8>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct StorageStoreFileEntryRequest {
++    pub entry_proto: Vec<u8>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct StorageStoreFileEntryResponse {
++    pub component_path: String,
++    pub document_id: String,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct LookupFunctionHandleRequest {
++    pub handle: String,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct LookupFunctionHandleResponse {
++    pub component: String,
++    pub udf_path: String,
++}
 +
 +impl ConvexHttpService {
 +    pub fn into_router(self) -> Router {
@@ -23,6 +72,26 @@ index 000000000..57c47c870
 +            self.router
 +        }
 +    }
++}
++
++pub fn http_action_body_limit() -> RequestBodyLimitLayer {
++    RequestBodyLimitLayer::new(HTTP_ACTION_REQUEST_BODY_LIMIT)
++}
++
++pub async fn buffer_request_body(request: Request<Body>, next: Next) -> Response {
++    let (parts, body) = request.into_parts();
++    let error = match axum::body::to_bytes(body, usize::MAX).await {
++        Ok(body) => return next.run(Request::from_parts(parts, Body::from(body))).await,
++        Err(error) => error,
++    };
++    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
++    while let Some(cause) = source {
++        if cause.is::<http_body_util::LengthLimitError>() {
++            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
++        }
++        source = cause.source();
++    }
++    StatusCode::BAD_REQUEST.into_response()
 +}
 +
 +pub fn execution_context_headers(context: &ExecutionContext) -> Vec<(&'static str, String)> {
@@ -55,7 +124,7 @@ index 000000000..57c47c870
 +    })
 +}
 diff --git a/crates/common/src/http/mod.rs b/crates/common/src/http/mod.rs
-index dafe764d1..189a5dedf 100644
+index d0e757e0c..4dfedbafa 100644
 --- a/crates/common/src/http/mod.rs
 +++ b/crates/common/src/http/mod.rs
 @@ -130,6 +130,7 @@ use crate::{
@@ -66,7 +135,7 @@ index dafe764d1..189a5dedf 100644
  pub mod extract;
  pub mod fetch;
  pub mod fork_of_axum_serve;
-@@ -1331,23 +1332,6 @@ impl<T: fmt::Display> fmt::Display for LogOptFmt<T> {
+@@ -1363,23 +1364,6 @@ impl<T: fmt::Display> fmt::Display for LogOptFmt<T> {
      }
  }
  
@@ -104,10 +173,10 @@ index ca716137f..1ff737b10 100644
                  truncated_messages.push(message);
              } else {
 diff --git a/crates/function_runner/Cargo.toml b/crates/function_runner/Cargo.toml
-index 5bc866196..3c9a6076e 100644
+index 39760fdd2..c8b334ab1 100644
 --- a/crates/function_runner/Cargo.toml
 +++ b/crates/function_runner/Cargo.toml
-@@ -28,6 +28,8 @@ tracy-tracing = ["common/tracy-tracing"]
+@@ -27,6 +27,8 @@ testing = [
  anyhow = { workspace = true }
  async-trait = { workspace = true }
  async_lru = { workspace = true }
@@ -116,7 +185,7 @@ index 5bc866196..3c9a6076e 100644
  common = { workspace = true }
  database = { workspace = true }
  errors = { workspace = true }
-@@ -41,15 +43,19 @@ metrics = { workspace = true }
+@@ -40,15 +42,19 @@ metrics = { workspace = true }
  model = { workspace = true }
  moka = { workspace = true }
  parking_lot = { workspace = true }
@@ -150,10 +219,10 @@ index 1039e72da..3340a8431 100644
  #[async_trait]
 diff --git a/crates/function_runner/src/remote.rs b/crates/function_runner/src/remote.rs
 new file mode 100644
-index 000000000..8c1ff1f65
+index 000000000..de658f2ed
 --- /dev/null
 +++ b/crates/function_runner/src/remote.rs
-@@ -0,0 +1,1050 @@
+@@ -0,0 +1,1037 @@
 +use std::{
 +    collections::{
 +        BTreeMap,
@@ -207,11 +276,7 @@ index 000000000..8c1ff1f65
 +    },
 +};
 +use errors::ErrorMetadata;
-+use futures::{
-+    select_biased,
-+    FutureExt,
-+    StreamExt,
-+};
++use futures::StreamExt;
 +use keybroker::{
 +    funrun_auth::{
 +        funrun_auth_header,
@@ -386,13 +451,12 @@ index 000000000..8c1ff1f65
 +        let mut current = BTreeSet::new();
 +        loop {
 +            match lookup_host((host.as_str(), port)).await {
-+                Ok(addrs) => update_endpoints(&tx, &mut current, addrs.collect()).await,
++                Ok(addrs) => {
++                    update_endpoints(&tx, &empty_since, &mut current, addrs.collect()).await
++                },
 +                Err(e) => {
 +                    tracing::warn!("[funrun-lb] DNS resolution for {host}:{port} failed: {e}")
 +                },
-+            }
-+            if !current.is_empty() {
-+                empty_since.send_if_modified(|since| since.take().is_some());
 +            }
 +            refresh_rt.wait(*FUNRUN_LB_REFRESH_INTERVAL).await;
 +        }
@@ -401,6 +465,7 @@ index 000000000..8c1ff1f65
 +
 +async fn update_endpoints(
 +    tx: &mpsc::Sender<Change<SocketAddr, Endpoint>>,
++    empty_since: &watch::Sender<Option<Instant>>,
 +    current: &mut BTreeSet<SocketAddr>,
 +    resolved: BTreeSet<SocketAddr>,
 +) {
@@ -412,6 +477,9 @@ index 000000000..8c1ff1f65
 +        if let Ok(endpoint) = funrun_endpoint(&format!("http://{addr}"))
 +            && tx.send(Change::Insert(*addr, endpoint)).await.is_ok()
 +        {
++            if next.is_empty() {
++                empty_since.send_if_modified(|since| since.take().is_some());
++            }
 +            next.insert(*addr);
 +        }
 +    }
@@ -434,7 +502,7 @@ index 000000000..8c1ff1f65
 +    rt: RT,
 +    instance_secret: DeploymentSecret,
 +    endpoints_empty_since: watch::Receiver<Option<Instant>>,
-+    snapshot_pins: Arc<SnapshotPins>,
++    snapshot_pins: &'static SnapshotPins,
 +}
 +
 +enum AttemptFailure {
@@ -542,7 +610,7 @@ index 000000000..8c1ff1f65
 +            rt,
 +            instance_secret,
 +            endpoints_empty_since,
-+            snapshot_pins: SnapshotPins::install(&database),
++            snapshot_pins: SnapshotPins::install(database),
 +        })
 +    }
 +
@@ -623,14 +691,6 @@ index 000000000..8c1ff1f65
 +        log_line_sender: &Option<mpsc::UnboundedSender<LogLine>>,
 +    ) -> Result<pb::funrun::RunFunctionResult, AttemptFailure> {
 +        let req = self.authenticated_request(request.clone())?;
-+        self.stream_run_function(req, log_line_sender).await
-+    }
-+
-+    async fn stream_run_function(
-+        &self,
-+        req: tonic::Request<pb::funrun::RunFunctionRequest>,
-+        log_line_sender: &Option<mpsc::UnboundedSender<LogLine>>,
-+    ) -> Result<pb::funrun::RunFunctionResult, AttemptFailure> {
 +        let mut stream = timeout(FUNRUN_RESPONSE_TIMEOUT, self.client().run_function(req))
 +            .await
 +            .map_err(|_| AttemptFailure::TimedOut)?
@@ -682,15 +742,15 @@ index 000000000..8c1ff1f65
 +        identity: Identity,
 +        ts: RepeatableTimestamp,
 +        existing_writes: FunctionWrites,
-+        function_metadata: Option<FunctionMetadata>,
++        FunctionMetadata {
++            path_and_args,
++            journal,
++        }: FunctionMetadata,
 +        default_system_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
 +        in_memory_index_last_modified: BTreeMap<IndexId, Timestamp>,
 +        context: ExecutionContext,
 +    ) -> anyhow::Result<pb::funrun::RunFunctionRequest> {
-+        let component = function_metadata
-+            .as_ref()
-+            .map(|m| m.path_and_args.path().component)
-+            .unwrap_or(common::components::ComponentId::Root);
++        let component = path_and_args.path().component;
 +        let auth_header = match udf_type {
 +            UdfType::Action => token_to_authorization_header(identity.clone().into())?,
 +            _ => None,
@@ -699,23 +759,13 @@ index 000000000..8c1ff1f65
 +            .key_broker
 +            .issue_action_token_at(component, callback_token_issued_at(&identity));
 +        let existing_writes = writes_to_proto(existing_writes)?;
-+        let (path_and_args, journal) = match function_metadata {
-+            Some(FunctionMetadata {
-+                path_and_args,
-+                journal,
-+            }) => (
-+                Some(pb::common::ValidatedPathAndArgs::try_from(path_and_args)?),
-+                Some(journal.into()),
-+            ),
-+            None => (None, None),
-+        };
 +        Ok(pb::funrun::RunFunctionRequest {
 +            udf_type: pb::common::UdfType::from(udf_type) as i32,
 +            identity: Some(identity.try_into()?),
 +            ts: Some(ts.into()),
 +            existing_writes,
-+            path_and_args,
-+            journal,
++            path_and_args: Some(path_and_args.try_into()?),
++            journal: Some(journal.into()),
 +            default_system_env_vars: env_vars_to_proto(default_system_env_vars),
 +            in_memory_index_last_modified: index_last_modified_to_proto(
 +                in_memory_index_last_modified,
@@ -735,7 +785,7 @@ index 000000000..8c1ff1f65
 +        ts: RepeatableTimestamp,
 +        existing_writes: FunctionWrites,
 +        log_line_sender: Option<mpsc::UnboundedSender<LogLine>>,
-+        function_metadata: Option<FunctionMetadata>,
++        function_metadata: FunctionMetadata,
 +        default_system_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
 +        in_memory_index_last_modified: BTreeMap<IndexId, Timestamp>,
 +        context: ExecutionContext,
@@ -745,7 +795,7 @@ index 000000000..8c1ff1f65
 +        FunctionUsageStats,
 +    )> {
 +        let inert_identity: InertIdentity = identity.clone().into();
-+        let path_and_args = function_metadata.as_ref().map(|m| m.path_and_args.clone());
++        let path_and_args = function_metadata.path_and_args.clone();
 +        let request = self.run_function_request(
 +            udf_type,
 +            identity,
@@ -778,7 +828,7 @@ index 000000000..8c1ff1f65
 +        };
 +        let outcome = FunctionOutcome::from_proto(
 +            outcome.context("funrun response missing outcome")?,
-+            path_and_args,
++            Some(path_and_args),
 +            None,
 +            inert_identity,
 +        )?;
@@ -878,17 +928,15 @@ index 000000000..8c1ff1f65
 +                self.http_action_attempt(request.clone())
 +            })
 +            .await
-+        }
-+        .fuse();
-+        futures::pin_mut!(dispatch);
-+        let (mut stream, first) = select_biased! {
-+            _ = http_response_streamer.sender.closed().fuse() => {
++        };
++        let (mut stream, mut next) = tokio::select! {
++            biased;
++            _ = http_response_streamer.sender.closed() => {
 +                anyhow::bail!(ErrorMetadata::client_disconnect());
 +            },
 +            opened = dispatch => opened?,
 +        };
-+        let mut result: Option<pb::funrun::RunFunctionResult> = None;
-+        let mut next = first;
++        let mut result = None;
 +        while let Some(part) = next {
 +            forward_http_action_part(
 +                part,
@@ -896,13 +944,12 @@ index 000000000..8c1ff1f65
 +                &log_line_sender,
 +                &mut http_response_streamer,
 +            )?;
-+            let message = stream.message().fuse();
-+            futures::pin_mut!(message);
-+            next = select_biased! {
-+                _ = http_response_streamer.sender.closed().fuse() => {
++            next = tokio::select! {
++                biased;
++                _ = http_response_streamer.sender.closed() => {
 +                    anyhow::bail!(ErrorMetadata::client_disconnect());
 +                },
-+                part = message => match part {
++                part = stream.message() => match part {
 +                    Err(_) if result.is_some() => None,
 +                    part => part
 +                        .map_err(status_into_anyhow)
@@ -1030,7 +1077,7 @@ index 000000000..8c1ff1f65
 +                    ts,
 +                    existing_writes,
 +                    log_line_sender,
-+                    function_metadata,
++                    function_metadata.context("function metadata missing")?,
 +                    default_system_env_vars,
 +                    in_memory_index_last_modified,
 +                    context,
@@ -1138,15 +1185,10 @@ index 000000000..8c1ff1f65
 +
 +#[cfg(test)]
 +mod tests {
-+    use errors::ErrorMetadata;
++    use futures::FutureExt;
 +    use pb::error_metadata::ErrorMetadataStatusExt;
-+    use tonic::transport::Endpoint;
 +
-+    use super::{
-+        AttemptFailure,
-+        RetryReason,
-+        UdfType,
-+    };
++    use super::*;
 +
 +    const ALL: [UdfType; 4] = [
 +        UdfType::Query,
@@ -1157,6 +1199,20 @@ index 000000000..8c1ff1f65
 +
 +    fn reasons(failure: &AttemptFailure) -> Vec<Option<RetryReason>> {
 +        ALL.iter().map(|t| failure.retry_reason(*t)).collect()
++    }
++
++    #[tokio::test]
++    async fn a_full_discovery_queue_does_not_block_the_first_rpc() {
++        let (_channel, tx) = Channel::balance_channel(1);
++        let (empty_since, ready) = watch::channel(Some(Instant::now()));
++        let addrs = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
++        let mut current = BTreeSet::new();
++        assert!(
++            update_endpoints(&tx, &empty_since, &mut current, addrs.into())
++                .now_or_never()
++                .is_none()
++        );
++        assert!(ready.borrow().is_none());
 +    }
 +
 +    #[tokio::test]
@@ -1206,10 +1262,10 @@ index 000000000..8c1ff1f65
 +}
 diff --git a/crates/function_runner/src/remote/proto.rs b/crates/function_runner/src/remote/proto.rs
 new file mode 100644
-index 000000000..73613dfbf
+index 000000000..9adcb9017
 --- /dev/null
 +++ b/crates/function_runner/src/remote/proto.rs
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,407 @@
 +use std::{
 +    collections::BTreeMap,
 +    str::FromStr,
@@ -1560,11 +1616,13 @@ index 000000000..73613dfbf
 +    Vec<pb::funrun::FilterConditionRead>,
 +) {
 +    (
-+        Vec::from(reads.text_queries)
++        reads
++            .text_queries
 +            .into_iter()
 +            .map(text_query_term_read_to_proto)
 +            .collect(),
-+        Vec::from(reads.filter_conditions)
++        reads
++            .filter_conditions
 +            .into_iter()
 +            .map(filter_condition_read_to_proto)
 +            .collect(),
@@ -1575,18 +1633,15 @@ index 000000000..73613dfbf
 +    text_queries: Vec<pb::funrun::TextQueryTermRead>,
 +    filter_conditions: Vec<pb::funrun::FilterConditionRead>,
 +) -> anyhow::Result<SearchQueryReads> {
-+    let text_queries: Vec<TextQueryTermRead> = text_queries
++    let text_queries = text_queries
 +        .into_iter()
 +        .map(text_query_term_read_from_proto)
 +        .collect::<anyhow::Result<_>>()?;
-+    let filter_conditions: Vec<FilterConditionRead> = filter_conditions
++    let filter_conditions = filter_conditions
 +        .into_iter()
 +        .map(filter_condition_read_from_proto)
 +        .collect::<anyhow::Result<_>>()?;
-+    Ok(SearchQueryReads::new(
-+        text_queries.into(),
-+        filter_conditions.into(),
-+    ))
++    Ok(SearchQueryReads::new(text_queries, filter_conditions))
 +}
 +
 +#[cfg(test)]
@@ -1655,10 +1710,10 @@ index 000000000..091d79c57
 +}
 diff --git a/crates/function_runner/src/remote/snapshot_rpc.rs b/crates/function_runner/src/remote/snapshot_rpc.rs
 new file mode 100644
-index 000000000..4fd087eba
+index 000000000..e8de7f304
 --- /dev/null
 +++ b/crates/function_runner/src/remote/snapshot_rpc.rs
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,463 @@
 +use std::{
 +    collections::{
 +        btree_map::Entry,
@@ -1685,6 +1740,7 @@ index 000000000..4fd087eba
 +use database::{
 +    Database,
 +    Snapshot,
++    TableCounts,
 +    TextIndexManagerSnapshot,
 +};
 +use errors::ErrorMetadata;
@@ -1730,30 +1786,23 @@ index 000000000..4fd087eba
 +}
 +
 +pub(super) struct SnapshotPin {
-+    pins: Arc<SnapshotPins>,
++    pins: &'static SnapshotPins,
 +    ts: Timestamp,
 +}
 +
-+static SNAPSHOT_PINS: OnceLock<Arc<SnapshotPins>> = OnceLock::new();
++static SNAPSHOT_PINS: OnceLock<SnapshotPins> = OnceLock::new();
 +
 +impl SnapshotPins {
-+    pub(super) fn install<RT: Runtime>(database: &Database<RT>) -> Arc<Self> {
-+        let searcher = database.searcher.clone();
-+        let search_storage = database.search_storage.clone();
-+        let database = database.clone();
-+        SNAPSHOT_PINS
-+            .get_or_init(|| {
-+                Arc::new(Self {
-+                    snapshot_at: Box::new(move |ts| database.snapshot(ts)),
-+                    searcher,
-+                    search_storage,
-+                    pinned: Mutex::new(BTreeMap::new()),
-+                })
-+            })
-+            .clone()
++    pub(super) fn install<RT: Runtime>(database: Database<RT>) -> &'static Self {
++        SNAPSHOT_PINS.get_or_init(|| Self {
++            searcher: database.searcher.clone(),
++            search_storage: database.search_storage.clone(),
++            snapshot_at: Box::new(move |ts| database.snapshot(ts)),
++            pinned: Mutex::new(BTreeMap::new()),
++        })
 +    }
 +
-+    pub(super) fn pin(self: &Arc<Self>, ts: RepeatableTimestamp) -> Option<SnapshotPin> {
++    pub(super) fn pin(&'static self, ts: RepeatableTimestamp) -> Option<SnapshotPin> {
 +        let retained = self
 +            .pinned
 +            .lock()
@@ -1771,7 +1820,7 @@ index 000000000..4fd087eba
 +            }
 +        }
 +        Some(SnapshotPin {
-+            pins: self.clone(),
++            pins: self,
 +            ts: *ts,
 +        })
 +    }
@@ -1808,7 +1857,7 @@ index 000000000..4fd087eba
 +    }
 +}
 +
-+fn installed_pins() -> anyhow::Result<&'static Arc<SnapshotPins>> {
++fn installed_pins() -> anyhow::Result<&'static SnapshotPins> {
 +    SNAPSHOT_PINS
 +        .get()
 +        .context("funrun snapshot routes need CONVEX_FUNRUN_ADDR on this backend")
@@ -1837,35 +1886,33 @@ index 000000000..4fd087eba
 +        .ts
 +        .context("missing ts")
 +        .and_then(RepeatableTimestamp::try_from)
-+        .and_then(|ts| installed_pins()?.snapshot(ts));
++        .and_then(|ts| installed_pins()?.snapshot(ts))
++        .map(|snapshot| snapshot.table_counts);
++    table_counts_response(counts)
++}
++
++fn table_counts_response(
++    counts: anyhow::Result<Option<TableCounts>>,
++) -> SnapshotTableCountsResponse {
 +    match counts {
-+        Ok(snapshot) => table_counts_response(snapshot.table_counts.map(|counts| {
-+            counts
++        Ok(Some(counts)) => SnapshotTableCountsResponse {
++            available: true,
++            tablets: counts
 +                .tables
 +                .iter()
-+                .map(|(tablet_id, count)| (*tablet_id, count.num_values()))
-+                .collect()
-+        })),
++                .map(|(tablet_id, count)| TabletCount {
++                    tablet_id: String::from(tablet_id.0),
++                    count: count.num_values(),
++                })
++                .collect(),
++            error: None,
++        },
++        Ok(None) => SnapshotTableCountsResponse::default(),
 +        Err(error) => SnapshotTableCountsResponse {
 +            available: false,
 +            tablets: vec![],
 +            error: Some(snapshot_error(error)),
 +        },
-+    }
-+}
-+
-+fn table_counts_response(counts: Option<BTreeMap<TabletId, u64>>) -> SnapshotTableCountsResponse {
-+    SnapshotTableCountsResponse {
-+        available: counts.is_some(),
-+        tablets: counts
-+            .into_iter()
-+            .flatten()
-+            .map(|(tablet_id, count)| TabletCount {
-+                tablet_id: tablet_id.to_string(),
-+                count,
-+            })
-+            .collect(),
-+        error: None,
 +    }
 +}
 +
@@ -2023,62 +2070,45 @@ index 000000000..4fd087eba
 +
 +#[cfg(test)]
 +mod tests {
-+    use std::collections::BTreeMap;
-+
 +    use common::{
 +        document::{
 +            CreationTime,
-+            DocumentUpdate,
 +            ResolvedDocument,
 +        },
-+        index::IndexKeyBytes,
-+        types::{
-+            IndexId,
-+            IndexName,
-+            RepeatableTimestamp,
-+            WriteTimestamp,
-+        },
++        types::WriteTimestamp,
 +    };
-+    use errors::{
-+        ErrorMetadata,
-+        ErrorMetadataAnyhowExt,
-+    };
-+    use search::{
-+        CandidateRevision,
-+        TextSearchResults,
-+    };
-+    use sync_types::Timestamp;
++    use errors::ErrorMetadataAnyhowExt;
 +    use value::{
 +        InternalId,
 +        ResolvedDocumentId,
-+        TabletId,
 +    };
 +
 +    use super::*;
 +
-+    fn with_error(error: anyhow::Error) -> SnapshotTableCountsResponse {
-+        SnapshotTableCountsResponse {
-+            available: false,
-+            tablets: vec![],
-+            error: Some(snapshot_error(error)),
-+        }
-+    }
-+
 +    #[test]
 +    fn table_counts_cross_the_wire() {
-+        let counts = BTreeMap::from([(TabletId::MIN, 7)]);
++        let mut count = database::TableCount::empty();
++        count.insert(&value::ConvexObject::empty());
++        let counts = TableCounts {
++            tables: [(TabletId::MIN, count)].into_iter().collect(),
++            num_user_documents: 1,
++            user_tables_size: count.total_size(),
++            user_docs_size: count.total_size(),
++        };
++        let round_trip = |counts| table_counts(table_counts_response(counts));
 +        assert_eq!(
-+            table_counts(table_counts_response(Some(counts.clone()))).unwrap(),
-+            Some(counts)
++            round_trip(Ok(Some(counts))).unwrap(),
++            Some(BTreeMap::from([(TabletId::MIN, 1)]))
 +        );
-+        assert_eq!(table_counts(table_counts_response(None)).unwrap(), None);
-+        let rejected = table_counts(with_error(
-+            ErrorMetadata::rejected_before_execution("LeaderBusy", "busy").into(),
-+        ))
++        assert_eq!(round_trip(Ok(None)).unwrap(), None);
++        let rejected = round_trip(Err(ErrorMetadata::rejected_before_execution(
++            "LeaderBusy",
++            "busy",
++        )
++        .into()))
 +        .unwrap_err();
 +        assert!(rejected.downcast_ref::<ErrorMetadata>().is_none());
-+        let expired =
-+            table_counts(with_error(ErrorMetadata::out_of_retention().into())).unwrap_err();
++        let expired = round_trip(Err(ErrorMetadata::out_of_retention().into())).unwrap_err();
 +        assert!(expired.is_out_of_retention());
 +    }
 +
@@ -2148,10 +2178,10 @@ index 000000000..4fd087eba
 +    }
 +}
 diff --git a/crates/isolate/src/client.rs b/crates/isolate/src/client.rs
-index 107a7e8da..6d30684c2 100644
+index 431911745..49f5965bb 100644
 --- a/crates/isolate/src/client.rs
 +++ b/crates/isolate/src/client.rs
-@@ -528,6 +528,8 @@ pub fn initialize_v8() {
+@@ -527,6 +527,8 @@ pub fn initialize_v8() {
      });
  }
  
@@ -2160,7 +2190,7 @@ index 107a7e8da..6d30684c2 100644
  /// The V8 code all expects to run on a single thread, which makes it ineligible
  /// for Tokio's scheduler, which wants the ability to move work across scheduler
  /// threads. Instead, we'll manage our V8 threads ourselves.
-@@ -1103,6 +1105,7 @@ pub struct SharedIsolateScheduler<RT: Runtime, W: IsolateWorker<RT>> {
+@@ -1102,6 +1104,7 @@ pub struct SharedIsolateScheduler<RT: Runtime, W: IsolateWorker<RT>> {
      /// recreated and there will be no penalty for reassigning this worker to a
      /// new client.
      available_workers: HashMap<String, VecDeque<IdleWorkerState>>,
@@ -2168,7 +2198,7 @@ index 107a7e8da..6d30684c2 100644
      /// Set of futures awaiting a response from an active worker.
      in_progress_workers:
          FuturesUnordered<Join<oneshot::Receiver<IdleWorkerInfo>, Ready<ActiveWorkerState>>>,
-@@ -1149,6 +1152,7 @@ impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
+@@ -1148,6 +1151,7 @@ impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
              in_progress_count: HashMap::new(),
              active_workers,
              available_workers: HashMap::new(),
@@ -2176,7 +2206,7 @@ index 107a7e8da..6d30684c2 100644
              max_workers,
              handles,
              max_active_workers_per_client: (max_workers * max_percent_per_client)
-@@ -1203,6 +1207,7 @@ impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
+@@ -1202,6 +1206,7 @@ impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
          internal_receiver: mpsc::UnboundedReceiver<Request<RT>>,
      ) {
          log_pool_max(self.worker.config().name, self.max_workers);
@@ -2184,7 +2214,7 @@ index 107a7e8da..6d30684c2 100644
          let mut report_stats = self.rt.wait(*HEAP_WORKER_REPORT_INTERVAL_SECONDS);
          let mut expired_receiver = receiver.expired_receiver();
          let limiter = self.worker.config().limiter.clone();
-@@ -1381,6 +1386,9 @@ impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
+@@ -1380,6 +1385,9 @@ impl<RT: Runtime, W: IsolateWorker<RT>> SharedIsolateScheduler<RT, W> {
              // It's possible that one of our own workers will end up being the
              // least-recently-used one.
          }

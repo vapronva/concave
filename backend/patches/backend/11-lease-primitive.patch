@@ -1,5 +1,5 @@
 diff --git a/crates/common/src/persistence/mod.rs b/crates/common/src/persistence/mod.rs
-index 3534232d3..c1aef019c 100644
+index 10cc6b5fb..c1ac3919e 100644
 --- a/crates/common/src/persistence/mod.rs
 +++ b/crates/common/src/persistence/mod.rs
 @@ -455,6 +455,10 @@ pub trait Persistence: Sync + Send + 'static {
@@ -28,7 +28,7 @@ index 187d304ee..9972905d9 100644
      }
 diff --git a/crates/postgres/src/ha.rs b/crates/postgres/src/ha.rs
 new file mode 100644
-index 000000000..608e60dce
+index 000000000..5e78c7344
 --- /dev/null
 +++ b/crates/postgres/src/ha.rs
 @@ -0,0 +1,123 @@
@@ -42,7 +42,7 @@ index 000000000..608e60dce
 +impl PostgresPersistence {
 +    pub async fn schema_initialized(
 +        pool: Arc<ConvexPgPool>,
-+        options: PostgresReaderOptions,
++        options: PostgresOptions,
 +    ) -> anyhow::Result<bool> {
 +        let schema = match &options.schema {
 +            Some(s) => SchemaName::new(s)?,
@@ -156,7 +156,7 @@ index 000000000..608e60dce
 +    }
 +}
 diff --git a/crates/postgres/src/lib.rs b/crates/postgres/src/lib.rs
-index 16f8cb50e..762a9b344 100644
+index 8df5d7862..070635955 100644
 --- a/crates/postgres/src/lib.rs
 +++ b/crates/postgres/src/lib.rs
 @@ -2,6 +2,7 @@
@@ -167,29 +167,23 @@ index 16f8cb50e..762a9b344 100644
  mod metrics;
  mod sql;
  
-@@ -338,12 +339,15 @@ impl PostgresPersistence {
+@@ -339,12 +340,13 @@ impl PostgresPersistence {
              lease_lost_shutdown,
          )
          .await?;
 -        let newly_created = {
--            let client = pool
--                .get_connection("check_newly_created", &schema, &options.instance_name)
--                .await?;
++        let probe = async {
+             let client = pool
+                 .get_connection("check_newly_created", &schema, &options.instance_name)
+                 .await?;
 -            Self::check_newly_created(&client, options.multitenant, &options.instance_name).await?
--        };
-+        let newly_created = lease
-+            .fatal_on_err(async {
-+                let client = pool
-+                    .get_connection("check_newly_created", &schema, &options.instance_name)
-+                    .await?;
-+                Self::check_newly_created(&client, options.multitenant, &options.instance_name)
-+                    .await
-+            })
-+            .await?;
++            Self::check_newly_created(&client, options.multitenant, &options.instance_name).await
+         };
++        let newly_created = lease.fatal_on_err(probe).await?;
          Ok(Self {
              newly_created: newly_created.into(),
              lease,
-@@ -515,6 +519,10 @@ impl Persistence for PostgresPersistence {
+@@ -516,6 +518,10 @@ impl Persistence for PostgresPersistence {
          })
      }
  
@@ -200,7 +194,7 @@ index 16f8cb50e..762a9b344 100644
      #[fastrace::trace]
      async fn write<'a>(
          &self,
-@@ -1774,23 +1782,10 @@ impl Lease {
+@@ -1779,23 +1785,10 @@ impl Lease {
              .as_nanos() as i64;
  
          tracing::info!("attempting to acquire lease");

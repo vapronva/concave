@@ -1,5 +1,5 @@
 diff --git a/crates/database/src/database.rs b/crates/database/src/database.rs
-index ee45753a5..75d40d116 100644
+index ee45753a5..128906ae2 100644
 --- a/crates/database/src/database.rs
 +++ b/crates/database/src/database.rs
 @@ -292,6 +292,8 @@ pub const MAX_OVERLOADED_FAILURES: u32 = 20;
@@ -64,19 +64,17 @@ index ee45753a5..75d40d116 100644
              virtual_system_mapping,
              bootstrap_metadata,
              invalidation_callback,
-@@ -1235,6 +1235,11 @@ impl<RT: Runtime> Database<RT> {
+@@ -1235,6 +1235,9 @@ impl<RT: Runtime> Database<RT> {
      }
  
      pub fn start_search_and_vector_bootstrap(&self) -> Box<dyn SpawnHandle> {
-+        let snapshot = self.snapshot_manager.lock().latest_snapshot();
-+        if !snapshot.text_indexes.is_bootstrapping() && !snapshot.vector_indexes.is_bootstrapping()
-+        {
++        if self.search_indexes_ready() {
 +            return self.runtime.spawn("search_and_vector_bootstrap", async {});
 +        }
          let worker = self.new_search_and_vector_bootstrap_worker();
          self.runtime
              .spawn("search_and_vector_bootstrap", async move {
-@@ -1243,7 +1248,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -1243,7 +1246,7 @@ impl<RT: Runtime> Database<RT> {
      }
  
      pub async fn finish_table_summary_bootstrap(&self) -> anyhow::Result<()> {
@@ -85,7 +83,7 @@ index ee45753a5..75d40d116 100644
      }
  
      fn new_search_and_vector_bootstrap_worker(&self) -> SearchIndexBootstrapWorker<RT> {
-@@ -1256,21 +1261,12 @@ impl<RT: Runtime> Database<RT> {
+@@ -1256,21 +1259,18 @@ impl<RT: Runtime> Database<RT> {
              snapshot.index_registry,
              vector_persistence,
              table_mapping,
@@ -94,22 +92,23 @@ index ee45753a5..75d40d116 100644
          )
      }
  
--    pub async fn shutdown(&self) -> anyhow::Result<()> {
+     pub async fn shutdown(&self) -> anyhow::Result<()> {
 -        self.committer.shutdown();
 -        self.subscriptions.shutdown();
 -        self.index_cache_handle.remove_deployment();
 -        self.retention_workers.shutdown().await?;
--        tracing::info!("Database shutdown");
--        Ok(())
--    }
--
++        self.shutdown_workers().await?;
+         tracing::info!("Database shutdown");
+         Ok(())
+     }
+ 
      pub fn retention_validator(&self) -> Arc<dyn RetentionValidator> {
 -        self.retention_manager.clone()
 +        self.leader_state.read().retention_manager.clone()
      }
  
      /// Load the set of documents and tombstones in the given table between
-@@ -1802,11 +1798,13 @@ impl<RT: Runtime> Database<RT> {
+@@ -1802,11 +1802,13 @@ impl<RT: Runtime> Database<RT> {
                      .as_ref()
                      .map(|snapshot| snapshot.table_registry.table_mapping().clone()),
              )) as Arc<dyn IndexReader>;
@@ -125,7 +124,7 @@ index ee45753a5..75d40d116 100644
                          .clone()
                          .caching_index_reader(reader, snapshot.index_registry),
                  );
-@@ -2067,14 +2065,14 @@ impl<RT: Runtime> Database<RT> {
+@@ -2067,14 +2069,14 @@ impl<RT: Runtime> Database<RT> {
                      RepeatablePersistence::new(
                          self.reader.clone(),
                          repeatable_ts,
@@ -142,7 +141,7 @@ index ee45753a5..75d40d116 100644
                  index_cache,
              ),
              Arc::new(TextIndexManagerSnapshot::new(
-@@ -2139,7 +2137,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2139,7 +2141,7 @@ impl<RT: Runtime> Database<RT> {
              snapshot,
              table_summaries: None,
              persistence_snapshot: repeatable_persistence.read_snapshot(ts)?,
@@ -151,7 +150,7 @@ index ee45753a5..75d40d116 100644
              persistence_reader: self.reader.clone(),
              retention_validator: self.retention_validator(),
          })
-@@ -2161,7 +2159,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2161,7 +2163,7 @@ impl<RT: Runtime> Database<RT> {
          task::consume_budget().await;
          let readonly = transaction.is_readonly();
          let result = self
@@ -160,7 +159,7 @@ index ee45753a5..75d40d116 100644
              .commit(transaction, write_source.into())
              .await?;
          if !readonly {
-@@ -2175,7 +2173,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2175,7 +2177,7 @@ impl<RT: Runtime> Database<RT> {
          &self,
          tables: BTreeSet<TableName>,
      ) -> anyhow::Result<()> {
@@ -169,7 +168,7 @@ index ee45753a5..75d40d116 100644
      }
  
      pub fn write_commits_since_load(&self) -> usize {
-@@ -2186,14 +2184,14 @@ impl<RT: Runtime> Database<RT> {
+@@ -2186,14 +2188,14 @@ impl<RT: Runtime> Database<RT> {
      /// N.B. Only use this function for user subscriptions. System subscriptions
      /// should use `subscribe_and_wait_for_invalidation`.
      pub async fn subscribe(&self, token: Token) -> anyhow::Result<Subscription> {
@@ -186,7 +185,7 @@ index ee45753a5..75d40d116 100644
          let invalid_ts = subscription.wait_for_invalidation().await;
          let current_ts = self.now_ts_for_reads();
          metrics::log_subscription_invalidation_lag(invalid_ts, *current_ts);
-@@ -2646,11 +2644,11 @@ impl<RT: Runtime> Database<RT> {
+@@ -2646,11 +2648,11 @@ impl<RT: Runtime> Database<RT> {
          ts: Timestamp,
      ) -> anyhow::Result<Result<Token, Option<Timestamp>>> {
          let _timer = metrics::refresh_token_timer();
@@ -201,7 +200,7 @@ index ee45753a5..75d40d116 100644
      }
  
      pub fn memory_consistency_check(&self) -> anyhow::Result<()> {
-@@ -2806,7 +2804,7 @@ impl<RT: Runtime> Database<RT> {
+@@ -2806,7 +2808,7 @@ impl<RT: Runtime> Database<RT> {
          &self,
          search_type: SearchType,
      ) -> SearchFlusherWakeSubscriber {
@@ -212,7 +211,7 @@ index ee45753a5..75d40d116 100644
  
 diff --git a/crates/database/src/database/ha.rs b/crates/database/src/database/ha.rs
 new file mode 100644
-index 000000000..197a5ed11
+index 000000000..facd3a6fd
 --- /dev/null
 +++ b/crates/database/src/database/ha.rs
 @@ -0,0 +1,280 @@
@@ -251,19 +250,29 @@ index 000000000..197a5ed11
 +}
 +
 +impl<RT: Runtime> DatabaseSnapshot<RT> {
++    pub async fn load_recent_follower(
++        runtime: RT,
++        reader: Arc<dyn PersistenceReader>,
++        virtual_system_mapping: VirtualSystemMapping,
++    ) -> anyhow::Result<(Self, Arc<dyn RetentionValidator>)> {
++        let ts = new_static_repeatable_recent(reader.as_ref()).await?;
++        let retention_validator: Arc<dyn RetentionValidator> = Arc::new(
++            FollowerRetentionManager::new_with_repeatable_ts(runtime.clone(), reader.clone(), ts)
++                .await?,
++        );
++        let validator = retention_validator.clone();
++        let snapshot = Self::load(runtime, reader, ts, validator, virtual_system_mapping).await?;
++        Ok((snapshot, retention_validator))
++    }
++
 +    pub async fn load_search_indexes(&mut self, options: FollowerOptions) -> anyhow::Result<()> {
 +        let persistence = RepeatablePersistence::new(
 +            self.persistence_reader.clone(),
 +            self.ts,
 +            self.retention_validator.clone(),
 +        );
-+        (self.snapshot.text_indexes, self.snapshot.vector_indexes) = bootstrap_search::<RT>(
-+            &self.snapshot,
-+            &persistence,
-+            self.retention_validator.as_ref(),
-+            options,
-+        )
-+        .await?;
++        (self.snapshot.text_indexes, self.snapshot.vector_indexes) =
++            bootstrap_search(&self.snapshot, &persistence, options).await?;
 +        Ok(())
 +    }
 +}
@@ -279,20 +288,9 @@ index 000000000..197a5ed11
 +        deployment_name: String,
 +    ) -> anyhow::Result<Self> {
 +        let _load_database_timer = metrics::load_database_timer();
-+        let snapshot_ts = new_static_repeatable_recent(reader.as_ref()).await?;
-+        let retention_manager: Arc<dyn RetentionValidator> = Arc::new(
-+            FollowerRetentionManager::new_with_repeatable_ts(
-+                runtime.clone(),
-+                reader.clone(),
-+                snapshot_ts,
-+            )
-+            .await?,
-+        );
-+        let mut db_snapshot = DatabaseSnapshot::load(
++        let (mut db_snapshot, retention_manager) = DatabaseSnapshot::load_recent_follower(
 +            runtime.clone(),
 +            reader.clone(),
-+            snapshot_ts,
-+            retention_manager.clone(),
 +            virtual_system_mapping.clone(),
 +        )
 +        .await?;
@@ -363,7 +361,12 @@ index 000000000..197a5ed11
 +            .context("database has no follower tailer")
 +    }
 +
-+    pub async fn shutdown(&self) -> anyhow::Result<()> {
++    pub(super) fn search_indexes_ready(&self) -> bool {
++        let snapshot = self.snapshot_manager.lock().latest_snapshot();
++        !snapshot.text_indexes.is_bootstrapping() && !snapshot.vector_indexes.is_bootstrapping()
++    }
++
++    pub(super) async fn shutdown_workers(&self) -> anyhow::Result<()> {
 +        let (committer, subscriptions, index_cache_handle, retention_workers, follower_tailer) = {
 +            let mut leader_state = self.leader_state.write();
 +            (
@@ -387,7 +390,6 @@ index 000000000..197a5ed11
 +        if let Some(follower_tailer) = follower_tailer {
 +            follower_tailer.shutdown().await?;
 +        }
-+        tracing::info!("Database shutdown");
 +        Ok(())
 +    }
 +
@@ -435,7 +437,6 @@ index 000000000..197a5ed11
 +            self.runtime.clone(),
 +            self.invalidation_callback.clone(),
 +        );
-+        let virtual_system_mapping = self.virtual_system_mapping.clone();
 +        let committer = Committer::start(
 +            log_writer,
 +            snapshot_writer,
@@ -443,20 +444,18 @@ index 000000000..197a5ed11
 +            self.runtime.clone(),
 +            retention_manager.clone(),
 +            preempt_signal,
-+            virtual_system_mapping,
++            self.virtual_system_mapping.clone(),
 +            index_cache_handle.clone(),
 +            self.deployment_name.clone(),
 +        );
 +        let old_subscriptions = {
 +            let mut leader_state = self.leader_state.write();
-+            let old_subscriptions = leader_state.subscriptions.clone();
 +            leader_state.committer = Some(committer);
-+            leader_state.subscriptions = subscriptions;
 +            leader_state.log = log_reader;
 +            leader_state.retention_manager = retention_manager as Arc<dyn RetentionValidator>;
 +            leader_state.retention_workers = Some(retention_workers);
 +            leader_state.index_cache_handle = Some(index_cache_handle);
-+            old_subscriptions
++            std::mem::replace(&mut leader_state.subscriptions, subscriptions)
 +        };
 +        old_subscriptions.shutdown();
 +        self.load_indexes_into_memory(
@@ -498,10 +497,10 @@ index 000000000..197a5ed11
 +}
 diff --git a/crates/database/src/follower_tailer.rs b/crates/database/src/follower_tailer.rs
 new file mode 100644
-index 000000000..ed778bf57
+index 000000000..1dda56b66
 --- /dev/null
 +++ b/crates/database/src/follower_tailer.rs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,585 @@
 +use std::{
 +    ops::Bound,
 +    sync::Arc,
@@ -510,16 +509,12 @@ index 000000000..ed778bf57
 +
 +use anyhow::Context;
 +use common::{
-+    bootstrap_model::index::search_index::SearchBackfillCursor,
 +    document::DocumentUpdateWithPrevTs,
 +    errors::{
 +        is_transient_db_error,
 +        report_error,
 +    },
-+    knobs::{
-+        MAX_REPEATABLE_TIMESTAMP_COMMIT_DELAY,
-+        SEARCH_WORKERS_MAX_CHECKPOINT_AGE,
-+    },
++    knobs::MAX_REPEATABLE_TIMESTAMP_COMMIT_DELAY,
 +    persistence::{
 +        new_static_repeatable_recent,
 +        PersistenceReader,
@@ -536,14 +531,12 @@ index 000000000..ed778bf57
 +    types::{
 +        RepeatableReason,
 +        RepeatableTimestamp,
-+        Timestamp,
 +    },
 +    value::TableNamespace,
 +    virtual_system_mapping::VirtualSystemMapping,
 +};
 +use errors::ErrorMetadataAnyhowExt;
 +use futures::{
-+    future::Fuse,
 +    FutureExt,
 +    TryStreamExt,
 +};
@@ -561,7 +554,7 @@ index 000000000..ed778bf57
 +        stream_transactions,
 +        TransactionRevisions,
 +    },
-+    search_index_bootstrap::SearchIndexBootstrapWorker,
++    search_index_bootstrap::ha::SearchBootstrap,
 +    snapshot_manager::{
 +        Snapshot,
 +        SnapshotManager,
@@ -579,8 +572,8 @@ index 000000000..ed778bf57
 +
 +#[derive(Clone, Copy, Debug)]
 +pub struct FollowerOptions {
-+    pub(crate) max_backoff: Duration,
-+    pub(crate) vector_indexes: bool,
++    max_backoff: Duration,
++    vector_indexes: bool,
 +}
 +
 +impl FollowerOptions {
@@ -594,26 +587,18 @@ index 000000000..ed778bf57
 +    };
 +}
 +
-+pub(crate) async fn bootstrap_search<RT: Runtime>(
++pub(crate) async fn bootstrap_search(
 +    snapshot: &Snapshot,
 +    persistence: &RepeatablePersistence,
-+    retention_validator: &dyn RetentionValidator,
 +    options: FollowerOptions,
 +) -> anyhow::Result<(TextIndexManager, VectorIndexManager)> {
-+    let backfill_floor = retention_validator.min_document_snapshot_ts().await?.max(
-+        persistence
-+            .upper_bound()
-+            .sub(*SEARCH_WORKERS_MAX_CHECKPOINT_AGE)
-+            .unwrap_or(RepeatableTimestamp::MIN),
-+    );
-+    let indexes = SearchIndexBootstrapWorker::<RT>::bootstrap(
-+        snapshot.index_registry.clone(),
-+        persistence,
-+        snapshot.table_mapping().namespace(TableNamespace::Global),
-+        options.vector_indexes,
-+        Some(*backfill_floor),
-+    )
-+    .await?;
++    let bootstrap = SearchBootstrap {
++        index_registry: snapshot.index_registry.clone(),
++        persistence: persistence.clone(),
++        table_mapping: snapshot.table_mapping().namespace(TableNamespace::Global),
++        vector_indexes: options.vector_indexes,
++    };
++    let indexes = bootstrap.bootstrap().await?;
 +    let vector_indexes = if options.vector_indexes {
 +        indexes.vector_index_manager
 +    } else {
@@ -622,15 +607,16 @@ index 000000000..ed778bf57
 +    Ok((indexes.text_index_manager, vector_indexes))
 +}
 +
-+pub(crate) fn backfill_resume_ts(
-+    cursor: &Option<SearchBackfillCursor>,
-+    floor: Option<Timestamp>,
-+) -> Option<Timestamp> {
-+    let ts = cursor.as_ref()?.last_segment_ts;
-+    floor.is_some_and(|floor| ts >= floor).then_some(ts)
++impl TransactionRevisions {
++    pub(crate) fn in_order(mut self, order: Order) -> Self {
++        if let Order::Desc = order {
++            self.revision_pairs.reverse();
++        }
++        self
++    }
 +}
 +
-+pub(crate) async fn checkpoint_in_retention(
++pub(crate) async fn retained_checkpoint(
 +    stored: Option<(TableSummarySnapshot, RepeatableTimestamp)>,
 +    retention_validator: &dyn RetentionValidator,
 +) -> anyhow::Result<Option<(TableSummarySnapshot, RepeatableTimestamp)>> {
@@ -649,7 +635,7 @@ index 000000000..ed778bf57
 +
 +type PromoteRequest = oneshot::Sender<anyhow::Result<Writer<SnapshotManager>>>;
 +type PromoteSignal = Result<PromoteRequest, oneshot::error::RecvError>;
-+type PromoteReceiver = Fuse<oneshot::Receiver<PromoteRequest>>;
++type PromoteReceiver = oneshot::Receiver<PromoteRequest>;
 +
 +#[derive(Clone)]
 +pub struct FollowerTailerClient {
@@ -702,14 +688,14 @@ index 000000000..ed778bf57
 +    }
 +}
 +
-+pub struct FollowerTailerHandle {
++pub(crate) struct FollowerTailerHandle {
 +    pub(crate) client: FollowerTailerClient,
 +    promote_tx: oneshot::Sender<PromoteRequest>,
 +    join: Box<dyn SpawnHandle>,
 +}
 +
 +impl FollowerTailerHandle {
-+    pub async fn promote(self) -> anyhow::Result<Writer<SnapshotManager>> {
++    pub(crate) async fn promote(self) -> anyhow::Result<Writer<SnapshotManager>> {
 +        let (reply_tx, reply_rx) = oneshot::channel();
 +        self.promote_tx
 +            .send(reply_tx)
@@ -722,13 +708,13 @@ index 000000000..ed778bf57
 +        Ok(writer)
 +    }
 +
-+    pub async fn shutdown(self) -> anyhow::Result<()> {
++    pub(crate) async fn shutdown(self) -> anyhow::Result<()> {
 +        drop(self.promote_tx);
 +        self.join.shutdown_and_join().await
 +    }
 +}
 +
-+pub struct FollowerLogTailer<RT: Runtime> {
++pub(crate) struct FollowerLogTailer<RT: Runtime> {
 +    runtime: RT,
 +    snapshot_writer: Writer<SnapshotManager>,
 +    reader: Arc<dyn PersistenceReader>,
@@ -742,7 +728,7 @@ index 000000000..ed778bf57
 +}
 +
 +impl<RT: Runtime> FollowerLogTailer<RT> {
-+    pub fn start(
++    pub(crate) fn start(
 +        runtime: RT,
 +        snapshot_writer: Writer<SnapshotManager>,
 +        reader: Arc<dyn PersistenceReader>,
@@ -780,12 +766,7 @@ index 000000000..ed778bf57
 +        }
 +    }
 +
-+    async fn go(
-+        mut self,
-+        mut tailed_ts: RepeatableTimestamp,
-+        promote_rx: oneshot::Receiver<PromoteRequest>,
-+    ) {
-+        let mut promote_rx = promote_rx.fuse();
++    async fn go(mut self, mut tailed_ts: RepeatableTimestamp, mut promote_rx: PromoteReceiver) {
 +        let signal = match self.warm_up(&mut tailed_ts, &mut promote_rx).await {
 +            Some(signal) => signal,
 +            None => {
@@ -914,7 +895,9 @@ index 000000000..ed778bf57
 +        backoff: &mut Backoff,
 +    ) -> Duration {
 +        tracing::warn!("[follower-tailer] tail at {tailed_ts} failed; cold-reloading: {e:#}");
-+        let e = match self.cold_reload(*tailed_ts).await {
++        let demand = *self.demand.borrow();
++        let minimum_ts = demand.map_or(*tailed_ts, |demand| demand.max(*tailed_ts));
++        let e = match self.cold_reload(minimum_ts).await {
 +            Ok(new_ts) => {
 +                *tailed_ts = new_ts;
 +                backoff.reset();
@@ -979,9 +962,6 @@ index 000000000..ed778bf57
 +        mut tailed_ts: RepeatableTimestamp,
 +    ) -> anyhow::Result<RepeatableTimestamp> {
 +        let max_ts = DatabaseSnapshot::<RT>::max_ts(self.reader.as_ref()).await?;
-+        if max_ts <= *tailed_ts {
-+            return Ok(tailed_ts);
-+        }
 +        let target = RepeatableTimestamp::new_validated(max_ts, RepeatableReason::IdleMaxTs);
 +        if let Err(e) = self.fast_forward_to(&mut tailed_ts, target).await {
 +            tracing::warn!("[follower-tailer] FINAL fast-forward failed; cold-reloading: {e:#}");
@@ -1042,13 +1022,8 @@ index 000000000..ed778bf57
 +        let snapshot = self.snapshot_writer.read().latest_snapshot();
 +        let persistence =
 +            RepeatablePersistence::new(self.reader.clone(), at, self.retention_validator.clone());
-+        let (text_indexes, vector_indexes) = bootstrap_search::<RT>(
-+            &snapshot,
-+            &persistence,
-+            self.retention_validator.as_ref(),
-+            self.options,
-+        )
-+        .await?;
++        let (text_indexes, vector_indexes) =
++            bootstrap_search(&snapshot, &persistence, self.options).await?;
 +        self.snapshot_writer
 +            .write()
 +            .overwrite_last_snapshot_text_and_vector_indexes(
@@ -1112,7 +1087,7 @@ index 000000000..ed778bf57
 +    }
 +}
 diff --git a/crates/database/src/lib.rs b/crates/database/src/lib.rs
-index ce70fd64b..ed6b2c939 100644
+index ce70fd64b..dcc6efe3d 100644
 --- a/crates/database/src/lib.rs
 +++ b/crates/database/src/lib.rs
 @@ -17,6 +17,7 @@ mod database;
@@ -1123,137 +1098,73 @@ index ce70fd64b..ed6b2c939 100644
  mod metrics;
  pub mod patch;
  pub mod persistence_helpers;
-@@ -71,6 +72,10 @@ pub use file_uploads::{
+@@ -71,6 +72,7 @@ pub use file_uploads::{
      PendingFileUpload,
      UploadedFileUpload,
  };
-+pub use follower_tailer::{
-+    FollowerOptions,
-+    FollowerTailerClient,
-+};
++pub use follower_tailer::*;
  pub use indexing::database_index_snapshot::{
      DatabaseIndexSnapshotCache,
      TimestampedIndexCache,
 diff --git a/crates/database/src/search_index_bootstrap.rs b/crates/database/src/search_index_bootstrap.rs
-index edfbddabe..c953b69d3 100644
+index e6a0b1754..9063f0ba2 100644
 --- a/crates/database/src/search_index_bootstrap.rs
 +++ b/crates/database/src/search_index_bootstrap.rs
-@@ -74,6 +74,7 @@ use vector::{
- use crate::{
-     bootstrap_model::index_workers::load_metadata_fast_forward_ts,
-     committer::CommitterClient,
-+    follower_tailer::backfill_resume_ts,
+@@ -77,6 +77,8 @@ use crate::{
      metrics::log_document_skipped,
  };
  
-@@ -109,6 +110,7 @@ impl IndexesToBootstrap {
-     fn create(
-         upper_bound: RepeatableTimestamp,
-         indexes_with_fast_forward_ts: Vec<(ParsedDocument<TabletIndexMetadata>, Option<Timestamp>)>,
-+        backfill_floor: Option<Timestamp>,
-     ) -> anyhow::Result<Self> {
-         let mut table_to_vector_indexes: BTreeMap<_, Vec<_>> = BTreeMap::new();
-         let mut table_to_text_indexes: BTreeMap<_, Vec<_>> = BTreeMap::new();
-@@ -137,7 +139,15 @@ impl IndexesToBootstrap {
-                             oldest_index_ts = min(oldest_index_ts, current_index_ts);
-                             snapshot_info.ts
-                         },
--                        VectorIndexState::Backfilling(_) => upper_bound.succ()?,
-+                        VectorIndexState::Backfilling(ref backfill_state) => {
-+                            match backfill_resume_ts(&backfill_state.cursor, backfill_floor) {
-+                                Some(ts) => {
-+                                    oldest_index_ts = min(oldest_index_ts, ts);
-+                                    ts
-+                                },
-+                                None => upper_bound.succ()?,
-+                            }
-+                        },
-                     };
-                     let vector_index_bootstrap_data = VectorIndexBootstrapData {
-                         index_id: index_id.internal_id().into(),
-@@ -161,15 +171,20 @@ impl IndexesToBootstrap {
-                     on_disk_state,
-                 } => {
-                     let text_index = match on_disk_state {
--                        TextIndexState::Backfilling(_) => {
--                            // We'll start a new memory search index starting at the next commit
-+                        TextIndexState::Backfilling(backfill_state) => {
-+                            // Unless a follower resumes from the backfill cursor, we'll start a
-+                            // new memory search index starting at the next commit
-                             // after our persistence upper bound. After
-                             // bootstrapping, all commits after
-                             // `persistence.upper_bound()` will flow through `Self::update`, so our
-                             // memory index contains all revisions `>=
-                             // persistence.upper_bound().succ()?`.
-+                            let memory_start =
-+                                backfill_resume_ts(&backfill_state.cursor, backfill_floor)
-+                                    .unwrap_or(*upper_bound);
-+                            oldest_index_ts = min(oldest_index_ts, memory_start);
-                             let memory_index = MemoryTextIndex::new(WriteTimestamp::Committed(
--                                upper_bound.succ()?,
-+                                memory_start.succ()?,
-                             ));
-                             TextIndex::Backfilling { memory_index }
-                         },
-@@ -495,7 +510,14 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
-     }
++pub(crate) mod ha;
++
+ pub const FINISHED_BOOTSTRAP_UPDATES: &str = "finished_bootstrap_updates";
  
-     async fn run(&mut self) -> anyhow::Result<()> {
--        let bootstrapped_indexes = self.bootstrap().await?;
-+        let bootstrapped_indexes = Self::bootstrap(
-+            self.index_registry.clone(),
-+            &self.persistence,
-+            self.table_mapping.clone(),
-+            true,
-+            None,
-+        )
-+        .await?;
-         let pause_client = self.runtime.pause_client();
-         pause_client.wait(FINISHED_BOOTSTRAP_UPDATES).await;
-         self.committer_client
-@@ -506,18 +528,21 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
+ pub struct SearchIndexBootstrapWorker<RT: Runtime> {
+@@ -505,8 +507,10 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
+             )
              .await
      }
++}
  
 -    async fn bootstrap(&self) -> anyhow::Result<BootstrappedSearchIndexes> {
-+    pub(crate) async fn bootstrap(
-+        index_registry: IndexRegistry,
-+        persistence: &RepeatablePersistence,
-+        table_mapping: NamespacedTableMapping,
-+        vector_indexes: bool,
-+        backfill_floor: Option<Timestamp>,
-+    ) -> anyhow::Result<BootstrappedSearchIndexes> {
++impl ha::SearchBootstrap {
++    pub(crate) async fn bootstrap(&self) -> anyhow::Result<BootstrappedSearchIndexes> {
          // Load all of the fast forward timestamps first to ensure that we stay within
          // the comparatively short valid time for the persistence snapshot
--        let snapshot = self
--            .persistence
--            .read_snapshot(self.persistence.upper_bound())?;
--        let registry = self.index_registry.clone();
--        let table_mapping = self.table_mapping.clone();
--        let get_index_futs = self
--            .index_registry
-+        let snapshot = persistence.read_snapshot(persistence.upper_bound())?;
-+        let registry = index_registry.clone();
-+        let get_index_futs = index_registry
+         let snapshot = self
+@@ -518,6 +522,7 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
+             .index_registry
              .all_text_and_vector_indexes()
              .into_iter()
-+            .filter(|index| vector_indexes || index.is_text_index())
++            .filter(|index| self.vector_indexes || index.is_text_index())
              .map(move |index| {
                  let registry = registry.clone();
                  let table_mapping = table_mapping.clone();
-@@ -536,9 +561,10 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
-         let indexes_with_fast_forward_ts =
-             try_join_buffer_unordered("get_index_futs", get_index_futs).await?;
-         let indexes_to_bootstrap = IndexesToBootstrap::create(
--            self.persistence.upper_bound(),
-+            persistence.upper_bound(),
-             indexes_with_fast_forward_ts,
-+            backfill_floor,
-         )?;
--        indexes_to_bootstrap.bootstrap(&self.persistence).await
-+        indexes_to_bootstrap.bootstrap(persistence).await
-     }
- }
+diff --git a/crates/database/src/search_index_bootstrap/ha.rs b/crates/database/src/search_index_bootstrap/ha.rs
+new file mode 100644
+index 000000000..6478f7b81
+--- /dev/null
++++ b/crates/database/src/search_index_bootstrap/ha.rs
+@@ -0,0 +1,20 @@
++use super::*;
++
++pub(crate) struct SearchBootstrap {
++    pub(crate) index_registry: IndexRegistry,
++    pub(crate) persistence: RepeatablePersistence,
++    pub(crate) table_mapping: NamespacedTableMapping,
++    pub(crate) vector_indexes: bool,
++}
++
++impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
++    pub(super) async fn bootstrap(&self) -> anyhow::Result<BootstrappedSearchIndexes> {
++        let bootstrap = SearchBootstrap {
++            index_registry: self.index_registry.clone(),
++            persistence: self.persistence.clone(),
++            table_mapping: self.table_mapping.clone(),
++            vector_indexes: true,
++        };
++        bootstrap.bootstrap().await
++    }
++}
 diff --git a/crates/database/src/table_registry.rs b/crates/database/src/table_registry.rs
 index 707ee3266..72f59a638 100644
 --- a/crates/database/src/table_registry.rs
@@ -1268,30 +1179,25 @@ index 707ee3266..72f59a638 100644
                      {
                          // Table deletion.
 diff --git a/crates/database/src/table_summary.rs b/crates/database/src/table_summary.rs
-index b0a79cb8a..a98e74994 100644
+index b0a79cb8a..01600e23b 100644
 --- a/crates/database/src/table_summary.rs
 +++ b/crates/database/src/table_summary.rs
-@@ -575,7 +575,11 @@ pub async fn bootstrap<RT: Runtime>(
+@@ -575,7 +575,10 @@ pub async fn bootstrap<RT: Runtime>(
          BootstrapKind::FromScratch => None,
          BootstrapKind::FromCheckpoint => TableSummarySnapshot::load(persistence.as_ref()).await?,
      };
 +    let stored_snapshot =
-+        crate::follower_tailer::checkpoint_in_retention(stored_snapshot, &*retention_validator)
-+            .await?;
++        crate::follower_tailer::retained_checkpoint(stored_snapshot, &*retention_validator).await?;
      let recent_ts = new_static_repeatable_recent(persistence.as_ref()).await?;
 +    let recent_ts = stored_snapshot.as_ref().map_or(target_ts, |_| recent_ts);
      let (table_mapping, _, index_registry, ..) =
          DatabaseSnapshot::<RT>::load_table_and_index_metadata(
              &RepeatablePersistence::new(
-@@ -632,7 +636,10 @@ pub async fn bootstrap<RT: Runtime>(
-     futures::pin_mut!(transaction_stream);
+@@ -633,6 +636,7 @@ pub async fn bootstrap<RT: Runtime>(
  
      let mut num_added = 0;
--    while let Some(transaction) = transaction_stream.try_next().await? {
-+    while let Some(mut transaction) = transaction_stream.try_next().await? {
-+        if let Order::Desc = order {
-+            transaction.revision_pairs.reverse();
-+        }
+     while let Some(transaction) = transaction_stream.try_next().await? {
++        let transaction = transaction.in_order(order);
          for revision_pair in transaction.revision_pairs {
              let revision_pair = match order {
                  Order::Asc => revision_pair,

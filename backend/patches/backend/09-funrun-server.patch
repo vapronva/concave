@@ -1,9 +1,9 @@
 diff --git a/crates/funrun_server/Cargo.toml b/crates/funrun_server/Cargo.toml
 new file mode 100644
-index 000000000..597641400
+index 000000000..9190253b9
 --- /dev/null
 +++ b/crates/funrun_server/Cargo.toml
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,49 @@
 +[package]
 +name = "funrun_server"
 +version = "0.1.0"
@@ -17,11 +17,9 @@ index 000000000..597641400
 +
 +[dependencies]
 +anyhow = { workspace = true }
-+async-trait = { workspace = true }
 +application = { workspace = true }
 +axum = { workspace = true }
 +base64 = { workspace = true }
-+bytes = { workspace = true }
 +clusters = { workspace = true }
 +cmd_util = { workspace = true }
 +common = { workspace = true }
@@ -30,7 +28,6 @@ index 000000000..597641400
 +errors = { workspace = true }
 +function_runner = { workspace = true }
 +futures = { workspace = true }
-+http = { workspace = true }
 +indexing = { workspace = true }
 +keybroker = { workspace = true }
 +model = { workspace = true }
@@ -47,7 +44,6 @@ index 000000000..597641400
 +strum = { workspace = true }
 +sync_types = { workspace = true }
 +tokio = { workspace = true }
-+tokio-stream = { workspace = true }
 +tonic = { workspace = true }
 +tracing = { workspace = true }
 +udf = { workspace = true }
@@ -59,12 +55,11 @@ index 000000000..597641400
 +workspace = true
 diff --git a/crates/funrun_server/src/callbacks.rs b/crates/funrun_server/src/callbacks.rs
 new file mode 100644
-index 000000000..c7dfed81e
+index 000000000..503d8b1bd
 --- /dev/null
 +++ b/crates/funrun_server/src/callbacks.rs
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,594 @@
 +use anyhow::Context;
-+use async_trait::async_trait;
 +use common::{
 +    bootstrap_model::components::handles::FunctionHandle,
 +    components::{
@@ -78,6 +73,11 @@ index 000000000..c7dfed81e
 +    },
 +    http::concave::{
 +        execution_context_headers,
++        LookupFunctionHandleRequest,
++        LookupFunctionHandleResponse,
++        StorageGetFileEntryResponse,
++        StorageStoreFileEntryRequest,
++        StorageStoreFileEntryResponse,
 +        CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER,
 +        CONVEX_ACTION_FUNCTION_NAME_HEADER,
 +        CONVEX_DEFERRED_AUTH_ERROR_HEADER,
@@ -122,7 +122,7 @@ index 000000000..c7dfed81e
 +    pub(crate) auth_header: Option<String>,
 +    pub(crate) request_identity: Identity,
 +    pub(crate) context: ExecutionContext,
-+    pub(crate) action_name: Option<String>,
++    pub(crate) action_name: String,
 +}
 +
 +impl HttpActionCallbacks {
@@ -158,9 +158,20 @@ index 000000000..c7dfed81e
 +            );
 +        }
 +        if let Some(auth) = &self.auth_header {
-+            req = req.header(http::header::AUTHORIZATION, auth);
++            req = req.header(reqwest::header::AUTHORIZATION, auth);
 +        }
 +        req
++    }
++
++    async fn post_json(
++        &self,
++        path: &str,
++        identity: &Identity,
++        context: &ExecutionContext,
++        body: &impl Serialize,
++    ) -> anyhow::Result<reqwest::Response> {
++        let request = self.request(path, identity, context).json(body);
++        checked(request.send().await?).await
 +    }
 +
 +    pub(crate) async fn post_proto<Req: Message, Resp: Message + Default>(
@@ -173,7 +184,7 @@ index 000000000..c7dfed81e
 +            .client
 +            .post(self.url(&path))
 +            .header(CONVEX_ACTIONS_CALLBACK_TOKEN_HEADER, &self.callback_token)
-+            .header(http::header::CONTENT_TYPE, "application/x-protobuf")
++            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
 +            .body(request.encode_to_vec())
 +            .send()
 +            .await
@@ -196,11 +207,7 @@ index 000000000..c7dfed81e
 +        args: SerializedArgs,
 +        context: &ExecutionContext,
 +    ) -> anyhow::Result<FunctionResult> {
-+        let body = RunFunctionBody {
-+            path: function_path.udf_path.to_string(),
-+            component_path: function_path.component.to_string(),
-+            args: wire_args(&args)?,
-+        };
++        let body = RunFunctionBody::new(&function_path, &args)?;
 +        let response = self
 +            .request(path, &identity, context)
 +            .json(&body)
@@ -208,24 +215,12 @@ index 000000000..c7dfed81e
 +            .await
 +            .with_context(|| format!("funrun action callback to {path} failed"))?;
 +        let text = checked(response).await?.text().await?;
-+        let parsed: RunFunctionResponse = serde_json::from_str(&text)
-+            .with_context(|| format!("funrun callback {path} returned unparseable body: {text}"))?;
-+        let result = match parsed {
-+            RunFunctionResponse::Success { value } => {
-+                let convex_value = ConvexValue::try_from(value)
-+                    .context("funrun callback success value was not a valid Convex value")?;
-+                Ok(JsonPackedValue::pack(convex_value))
-+            },
-+            RunFunctionResponse::Error {
-+                error_message,
-+                error_data,
-+            } => Err(build_js_error(error_message, error_data)),
-+        };
-+        Ok(FunctionResult { result })
++        parse_function_result(&text)
++            .with_context(|| format!("funrun callback {path} returned unparseable body: {text}"))
 +    }
 +}
 +
-+fn callback_status_error(path: &str, status: http::StatusCode, text: String) -> anyhow::Error {
++fn callback_status_error(path: &str, status: reqwest::StatusCode, text: String) -> anyhow::Error {
 +    let (code, message) = common::http::HttpError::error_message_from_bytes(text.as_bytes())
 +        .unwrap_or_else(|_| {
 +            (
@@ -272,23 +267,44 @@ index 000000000..c7dfed81e
 +    args: Box<RawValue>,
 +}
 +
-+#[derive(Deserialize)]
-+#[serde(tag = "status", rename_all = "camelCase")]
-+enum RunFunctionResponse {
-+    #[serde(rename_all = "camelCase")]
-+    Success { value: JsonValue },
-+    #[serde(rename_all = "camelCase")]
-+    Error {
-+        error_message: String,
-+        #[serde(default, deserialize_with = "deserialize_some")]
-+        error_data: Option<JsonValue>,
-+    },
++impl RunFunctionBody {
++    fn new(
++        function_path: &CanonicalizedComponentFunctionPath,
++        args: &SerializedArgs,
++    ) -> anyhow::Result<Self> {
++        Ok(Self {
++            path: function_path.udf_path.to_string(),
++            component_path: function_path.component.to_string(),
++            args: wire_args(args)?,
++        })
++    }
 +}
 +
-+fn deserialize_some<'de, D: serde::Deserializer<'de>>(
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct RunFunctionResponse<'a> {
++    status: &'a str,
++    #[serde(default, borrow, deserialize_with = "deserialize_some")]
++    value: Option<&'a RawValue>,
++    error_message: Option<String>,
++    #[serde(default, deserialize_with = "deserialize_some")]
++    error_data: Option<JsonValue>,
++}
++
++fn deserialize_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 +    deserializer: D,
-+) -> Result<Option<JsonValue>, D::Error> {
-+    JsonValue::deserialize(deserializer).map(Some)
++) -> Result<Option<T>, D::Error> {
++    T::deserialize(deserializer).map(Some)
++}
++
++fn parse_function_result(text: &str) -> anyhow::Result<FunctionResult> {
++    let parsed: RunFunctionResponse = serde_json::from_str(text)?;
++    let result = match (parsed.status, parsed.value, parsed.error_message) {
++        ("success", Some(value), _) => Ok(JsonPackedValue::from_network(value.get().to_owned())?),
++        ("error", _, Some(message)) => Err(build_js_error(message, parsed.error_data)),
++        _ => anyhow::bail!("invalid funrun callback response"),
++    };
++    Ok(FunctionResult { result })
 +}
 +
 +#[derive(Serialize)]
@@ -337,26 +353,6 @@ index 000000000..c7dfed81e
 +    url: Option<String>,
 +}
 +
-+#[derive(Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+struct StorageGetFileEntryResponse {
-+    component_path: String,
-+    entry_proto: Vec<u8>,
-+}
-+
-+#[derive(Serialize)]
-+#[serde(rename_all = "camelCase")]
-+struct StorageStoreFileEntryBody {
-+    entry_proto: Vec<u8>,
-+}
-+
-+#[derive(Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+struct StorageStoreFileEntryResponse {
-+    component_path: String,
-+    document_id: String,
-+}
-+
 +#[derive(Serialize)]
 +#[serde(rename_all = "camelCase")]
 +struct VectorSearchBody {
@@ -378,20 +374,7 @@ index 000000000..c7dfed81e
 +    score: f32,
 +}
 +
-+#[derive(Serialize)]
-+#[serde(rename_all = "camelCase")]
-+struct LookupFunctionHandleBody {
-+    handle: String,
-+}
-+
-+#[derive(Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+struct LookupFunctionHandleResponse {
-+    component: String,
-+    udf_path: String,
-+}
-+
-+#[async_trait]
++#[tonic::async_trait]
 +impl ActionCallbacks for HttpActionCallbacks {
 +    async fn create_ai_gateway_token(
 +        &self,
@@ -456,11 +439,8 @@ index 000000000..c7dfed81e
 +            scheduled_ts: scheduled_ts.as_secs_f64(),
 +        };
 +        let response = self
-+            .request("/api/actions/schedule_job", &identity, &context)
-+            .json(&body)
-+            .send()
++            .post_json("/api/actions/schedule_job", &identity, &context, &body)
 +            .await?;
-+        let response = checked(response).await?;
 +        let parsed: ScheduleJobResponse = response.json().await?;
 +        parsed.job_id.parse().context("invalid scheduled job id")
 +    }
@@ -470,14 +450,11 @@ index 000000000..c7dfed81e
 +        identity: Identity,
 +        virtual_id: DeveloperDocumentId,
 +    ) -> anyhow::Result<()> {
-+        let response = self
-+            .request("/api/actions/cancel_job", &identity, &self.context)
-+            .json(&CancelJobBody {
-+                id: virtual_id.to_string(),
-+            })
-+            .send()
++        let body = CancelJobBody {
++            id: virtual_id.to_string(),
++        };
++        self.post_json("/api/actions/cancel_job", &identity, &self.context, &body)
 +            .await?;
-+        checked(response).await?;
 +        Ok(())
 +    }
 +
@@ -490,16 +467,10 @@ index 000000000..c7dfed81e
 +            udf_path: path.udf_path.to_string(),
 +            component_path: path.component.to_string(),
 +        };
++        let path = "/api/actions/create_function_handle";
 +        let response = self
-+            .request(
-+                "/api/actions/create_function_handle",
-+                &identity,
-+                &self.context,
-+            )
-+            .json(&body)
-+            .send()
++            .post_json(path, &identity, &self.context, &body)
 +            .await?;
-+        let response = checked(response).await?;
 +        let parsed: CreateFunctionHandleResponse = response.json().await?;
 +        parsed.handle.parse().context("invalid function handle")
 +    }
@@ -510,14 +481,13 @@ index 000000000..c7dfed81e
 +        _component: ComponentId,
 +        storage_id: FileStorageId,
 +    ) -> anyhow::Result<Option<String>> {
++        let body = StorageIdBody {
++            storage_id: storage_id.to_string(),
++        };
++        let path = "/api/actions/storage_get_url";
 +        let response = self
-+            .request("/api/actions/storage_get_url", &identity, &self.context)
-+            .json(&StorageIdBody {
-+                storage_id: storage_id.to_string(),
-+            })
-+            .send()
++            .post_json(path, &identity, &self.context, &body)
 +            .await?;
-+        let response = checked(response).await?;
 +        let parsed: StorageGetUrlResponse = response.json().await?;
 +        Ok(parsed.url)
 +    }
@@ -528,14 +498,16 @@ index 000000000..c7dfed81e
 +        _component: ComponentId,
 +        storage_id: FileStorageId,
 +    ) -> anyhow::Result<()> {
-+        let response = self
-+            .request("/api/actions/storage_delete", &identity, &self.context)
-+            .json(&StorageIdBody {
-+                storage_id: storage_id.to_string(),
-+            })
-+            .send()
-+            .await?;
-+        checked(response).await?;
++        let body = StorageIdBody {
++            storage_id: storage_id.to_string(),
++        };
++        self.post_json(
++            "/api/actions/storage_delete",
++            &identity,
++            &self.context,
++            &body,
++        )
++        .await?;
 +        Ok(())
 +    }
 +
@@ -545,18 +517,13 @@ index 000000000..c7dfed81e
 +        _component: ComponentId,
 +        storage_id: FileStorageId,
 +    ) -> anyhow::Result<Option<(ComponentPath, FileStorageEntry)>> {
++        let body = StorageIdBody {
++            storage_id: storage_id.to_string(),
++        };
++        let path = "/api/actions/storage_get_file_entry";
 +        let response = self
-+            .request(
-+                "/api/actions/storage_get_file_entry",
-+                &identity,
-+                &self.context,
-+            )
-+            .json(&StorageIdBody {
-+                storage_id: storage_id.to_string(),
-+            })
-+            .send()
++            .post_json(path, &identity, &self.context, &body)
 +            .await?;
-+        let response = checked(response).await?;
 +        let parsed: Option<StorageGetFileEntryResponse> = response.json().await?;
 +        match parsed {
 +            None => Ok(None),
@@ -579,18 +546,13 @@ index 000000000..c7dfed81e
 +        entry: FileStorageEntry,
 +    ) -> anyhow::Result<(ComponentPath, DeveloperDocumentId)> {
 +        let entry_proto: pb::storage::FileStorageEntry = entry.into();
++        let body = StorageStoreFileEntryRequest {
++            entry_proto: entry_proto.encode_to_vec(),
++        };
++        let path = "/api/actions/storage_store_file_entry";
 +        let response = self
-+            .request(
-+                "/api/actions/storage_store_file_entry",
-+                &identity,
-+                &self.context,
-+            )
-+            .json(&StorageStoreFileEntryBody {
-+                entry_proto: entry_proto.encode_to_vec(),
-+            })
-+            .send()
++            .post_json(path, &identity, &self.context, &body)
 +            .await?;
-+        let response = checked(response).await?;
 +        let parsed: StorageStoreFileEntryResponse = response.json().await?;
 +        let component_path: ComponentPath = parsed.component_path.parse()?;
 +        let document_id: DeveloperDocumentId = parsed.document_id.parse()?;
@@ -602,13 +564,11 @@ index 000000000..c7dfed81e
 +        identity: Identity,
 +        query: JsonValue,
 +    ) -> anyhow::Result<(Vec<PublicVectorSearchQueryResult>, FunctionUsageStats)> {
-+        let mut req = self
++        let request = self
 +            .request("/api/actions/vector_search", &identity, &self.context)
++            .header(CONVEX_ACTION_FUNCTION_NAME_HEADER, &self.action_name)
 +            .json(&VectorSearchBody { query });
-+        if let Some(action_name) = &self.action_name {
-+            req = req.header(CONVEX_ACTION_FUNCTION_NAME_HEADER, action_name);
-+        }
-+        let response = checked(req.send().await?).await?;
++        let response = checked(request.send().await?).await?;
 +        let parsed: VectorSearchResponse = response.json().await?;
 +        let results = parsed
 +            .results
@@ -628,18 +588,13 @@ index 000000000..c7dfed81e
 +        identity: Identity,
 +        handle: FunctionHandle,
 +    ) -> anyhow::Result<CanonicalizedComponentFunctionPath> {
++        let body = LookupFunctionHandleRequest {
++            handle: String::from(handle),
++        };
++        let path = "/api/actions/lookup_function_handle";
 +        let response = self
-+            .request(
-+                "/api/actions/lookup_function_handle",
-+                &identity,
-+                &self.context,
-+            )
-+            .json(&LookupFunctionHandleBody {
-+                handle: String::from(handle),
-+            })
-+            .send()
++            .post_json(path, &identity, &self.context, &body)
 +            .await?;
-+        let response = checked(response).await?;
 +        let LookupFunctionHandleResponse {
 +            component,
 +            udf_path,
@@ -653,57 +608,49 @@ index 000000000..c7dfed81e
 +
 +#[cfg(test)]
 +mod tests {
-+    use common::components::ComponentPath;
-+    use serde_json::{
-+        json,
-+        Value as JsonValue,
++    use common::components::{
++        CanonicalizedComponentFunctionPath,
++        ComponentPath,
 +    };
++    use serde_json::json;
++    use sync_types::types::SerializedArgs;
 +
 +    use super::{
-+        build_js_error,
++        parse_function_result,
 +        RunFunctionBody,
-+        RunFunctionResponse,
 +    };
 +
 +    #[test]
-+    fn run_function_body_keeps_root_component_path_absolute() {
-+        let body = RunFunctionBody {
-+            path: "app.js:bump".to_string(),
-+            component_path: ComponentPath::root().to_string(),
-+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
++    fn run_function_body_keeps_root_component_path_absolute() -> anyhow::Result<()> {
++        let function_path = CanonicalizedComponentFunctionPath {
++            component: ComponentPath::root(),
++            udf_path: "app.js:bump".parse()?,
 +        };
-+        let encoded = serde_json::to_value(&body).unwrap();
-+        assert_eq!(encoded.get("componentPath"), Some(&json!("")));
-+        assert_eq!("".parse::<ComponentPath>().unwrap(), ComponentPath::root());
++        let args = SerializedArgs::from_args(vec![json!({ "n": 1 })])?;
++        let body = serde_json::to_value(RunFunctionBody::new(&function_path, &args)?)?;
++        let expected = json!({ "path": "app.js:bump", "componentPath": "", "args": { "n": 1 } });
++        assert_eq!(body, expected);
++        Ok(())
 +    }
 +
 +    #[test]
-+    fn run_function_response_keeps_null_error_data_distinct_from_absent() {
-+        let success: RunFunctionResponse =
-+            serde_json::from_value(json!({"status": "success", "value": 42})).unwrap();
-+        assert!(matches!(
-+            success,
-+            RunFunctionResponse::Success { value } if value == json!(42)
-+        ));
-+        let decode = |body: serde_json::Value| -> Option<JsonValue> {
-+            match serde_json::from_value(body).unwrap() {
-+                RunFunctionResponse::Error { error_data, .. } => error_data,
-+                RunFunctionResponse::Success { .. } => panic!("expected an error response"),
-+            }
-+        };
++    fn callback_preserves_packed_values_and_distinguishes_null_from_absent() -> anyhow::Result<()> {
++        let success =
++            parse_function_result(r#"{"status":"success","value":{"$integer":"AQAAAAAAAAA="}}"#)?;
 +        assert_eq!(
-+            decode(json!({"status": "error", "errorMessage": "nope"})),
-+            None
++            success.result.unwrap().as_str(),
++            r#"{"$integer":"AQAAAAAAAAA="}"#
 +        );
-+        assert_eq!(
-+            decode(json!({"status": "error", "errorMessage": "nope", "errorData": null})),
-+            Some(JsonValue::Null)
-+        );
-+        let custom = build_js_error("custom".to_string(), Some(JsonValue::Null));
-+        assert!(custom.custom_data.is_some());
-+        assert!(build_js_error("plain".to_string(), None)
-+            .custom_data
-+            .is_none());
++        let null = parse_function_result(r#"{"status":"success","value":null}"#)?;
++        assert_eq!(null.result.unwrap().as_str(), "null");
++        assert!(parse_function_result(r#"{"status":"success"}"#).is_err());
++        let plain = parse_function_result(r#"{"status":"error","errorMessage":"plain"}"#)?;
++        let custom = parse_function_result(
++            r#"{"status":"error","errorMessage":"custom","errorData":null}"#,
++        )?;
++        assert!(plain.result.unwrap_err().custom_data.is_none());
++        assert!(custom.result.unwrap_err().custom_data.is_some());
++        Ok(())
 +    }
 +}
 diff --git a/crates/funrun_server/src/config.rs b/crates/funrun_server/src/config.rs
@@ -793,16 +740,15 @@ index 000000000..f95d2f7b9
 +}
 diff --git a/crates/funrun_server/src/leader_snapshot.rs b/crates/funrun_server/src/leader_snapshot.rs
 new file mode 100644
-index 000000000..7875397d2
+index 000000000..87909b40c
 --- /dev/null
 +++ b/crates/funrun_server/src/leader_snapshot.rs
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,119 @@
 +use std::{
 +    collections::BTreeMap,
 +    sync::Arc,
 +};
 +
-+use async_trait::async_trait;
 +use common::{
 +    document::DocumentUpdate,
 +    query::{
@@ -867,7 +813,7 @@ index 000000000..7875397d2
 +    }
 +}
 +
-+#[async_trait]
++#[tonic::async_trait]
 +impl TableCountSnapshot for LeaderSnapshot {
 +    async fn count(&self, table: TabletId) -> anyhow::Result<Option<u64>> {
 +        let counts = self.counts.get_or_try_init(|| self.fetch_counts()).await?;
@@ -877,7 +823,7 @@ index 000000000..7875397d2
 +    }
 +}
 +
-+#[async_trait]
++#[tonic::async_trait]
 +impl TransactionTextSnapshot for LeaderSnapshot {
 +    async fn search(
 +        &self,
@@ -1279,10 +1225,10 @@ index 000000000..c54c549d4
 +}
 diff --git a/crates/funrun_server/src/service.rs b/crates/funrun_server/src/service.rs
 new file mode 100644
-index 000000000..4c4ddaa5a
+index 000000000..23e682431
 --- /dev/null
 +++ b/crates/funrun_server/src/service.rs
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,545 @@
 +use std::{
 +    collections::BTreeMap,
 +    pin::Pin,
@@ -1316,17 +1262,13 @@ index 000000000..4c4ddaa5a
 +use function_runner::{
 +    server::{
 +        validate_run_function_result,
-+        DeploymentStorage,
 +        FunctionMetadata,
-+        FunctionRunnerCore,
 +        HttpActionMetadata,
 +        RunRequestArgs,
 +    },
 +    FunctionWrites,
 +};
 +use futures::{
-+    select_biased,
-+    FutureExt,
 +    Stream,
 +    StreamExt,
 +};
@@ -1344,10 +1286,6 @@ index 000000000..4c4ddaa5a
 +use pb::error_metadata::ErrorMetadataStatusExt;
 +use sync_types::Timestamp;
 +use tokio::sync::mpsc;
-+use tokio_stream::wrappers::{
-+    ReceiverStream,
-+    UnboundedReceiverStream,
-+};
 +use tonic::{
 +    Request,
 +    Response,
@@ -1431,6 +1369,7 @@ index 000000000..4c4ddaa5a
 +            log_line_sender: Some(log_line_sender),
 +            function_started_sender: None,
 +            udf_type,
++            udf_runtime: None,
 +            identity: self.identity,
 +            existing_writes: self.existing_writes,
 +            default_system_env_vars: self.default_system_env_vars,
@@ -1486,7 +1425,7 @@ index 000000000..4c4ddaa5a
 +        callback_transport_url: Option<String>,
 +        callback_token: Option<String>,
 +        auth_header: Option<String>,
-+        action_name: Option<String>,
++        action_name: String,
 +    ) -> anyhow::Result<CommonRunInputs> {
 +        let identity = Identity::from_proto_unchecked(identity.context("missing identity")?)?;
 +        let ts: RepeatableTimestamp = ts.context("missing ts")?.try_into()?;
@@ -1568,18 +1507,12 @@ index 000000000..4c4ddaa5a
 +        } = req;
 +        let udf_type =
 +            UdfType::from(pb::common::UdfType::try_from(udf_type).context("invalid udf_type")?);
-+        let function_metadata = match path_and_args {
-+            Some(path_and_args) => Some(FunctionMetadata {
-+                path_and_args: ValidatedPathAndArgs::from_proto(path_and_args)?,
-+                journal: journal
-+                    .context("missing journal for query/mutation")?
-+                    .try_into()?,
-+            }),
-+            None => None,
++        let path_and_args = path_and_args.context("missing path_and_args")?;
++        let function_metadata = FunctionMetadata {
++            path_and_args: ValidatedPathAndArgs::from_proto(path_and_args)?,
++            journal: journal.context("missing journal")?.try_into()?,
 +        };
-+        let action_name = function_metadata
-+            .as_ref()
-+            .map(|m| m.path_and_args.path().udf_path.to_string());
++        let action_name = function_metadata.path_and_args.path().udf_path.to_string();
 +        let common = Self::decode_common_run_inputs(
 +            callback_client,
 +            identity,
@@ -1595,17 +1528,20 @@ index 000000000..4c4ddaa5a
 +            action_name,
 +        )?;
 +        let ts = common.ts;
-+        let (run_request_args, log_line_receiver) = common
++        let (run_request_args, mut log_lines) = common
 +            .into_run_request_args(&instance, fetch_client, udf_type)
 +            .await?;
-+        let result = Self::drive_and_stream_log_lines(
-+            &instance.core,
++        let run = instance.core.run_function_no_retention_check(
 +            run_request_args,
-+            function_metadata,
-+            log_line_receiver,
-+            part_tx,
-+        )
-+        .await;
++            Some(function_metadata),
++            None,
++        );
++        let forward_logs = async {
++            while let Some(line) = log_lines.recv().await {
++                forward_log_line(part_tx, line).await;
++            }
++        };
++        let (result, ()) = tokio::join!(biased; run, forward_logs);
 +        validate_run_function_result(udf_type, *ts, instance.retention_validator.clone()).await?;
 +        let (final_transaction, outcome, usage_stats) = result?;
 +        Ok(pb::funrun::RunFunctionResult {
@@ -1647,12 +1583,10 @@ index 000000000..4c4ddaa5a
 +        let head = HttpActionRequestHead::try_from(
 +            http_request_head.context("missing http_request_head")?,
 +        )?;
-+        let body: Option<futures::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>>> =
-+            http_request_body.map(|bytes| {
-+                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed()
-+            });
++        let body = http_request_body
++            .map(|bytes| futures::stream::once(async move { Ok(bytes.into()) }).boxed());
 +        let http_request = HttpActionRequest { head, body };
-+        let action_name = Some(http_module_path.path().udf_path.to_string());
++        let action_name = http_module_path.path().udf_path.to_string();
 +        let common = Self::decode_common_run_inputs(
 +            callback_client,
 +            identity,
@@ -1668,48 +1602,36 @@ index 000000000..4c4ddaa5a
 +            action_name,
 +        )?;
 +        let ts = common.ts;
-+        let (run_request_args, log_line_receiver) = common
++        let (run_request_args, mut log_lines) = common
 +            .into_run_request_args(&instance, fetch_client, UdfType::HttpAction)
 +            .await?;
-+        let (inner_response_sender, inner_response_receiver) = mpsc::unbounded_channel();
++        let (inner_response_sender, mut responses) = mpsc::unbounded_channel();
 +        let http_action_metadata = HttpActionMetadata {
 +            http_response_streamer: HttpActionResponseStreamer::new(inner_response_sender),
 +            http_module_path,
 +            routed_path,
 +            http_request,
 +        };
-+        let mut inner_response_stream =
-+            UnboundedReceiverStream::new(inner_response_receiver).fuse();
-+        let mut log_lines = UnboundedReceiverStream::new(log_line_receiver).fuse();
-+        let mut run_fut = Box::pin(instance.core.run_function_no_retention_check(
++        let run = instance.core.run_function_no_retention_check(
 +            run_request_args,
 +            None,
 +            Some(http_action_metadata),
-+        ))
-+        .fuse();
++        );
++        tokio::pin!(run);
 +        let result = loop {
-+            select_biased! {
-+                result = &mut run_fut => {
-+                    while let Some(log_line) = log_lines.next().await {
-+                        forward_http_log_line(part_tx, log_line).await;
-+                    }
-+                    while let Some(part) = inner_response_stream.next().await {
-+                        if forward_http_part(part_tx, part).await.is_err() {
-+                            anyhow::bail!(ErrorMetadata::client_disconnect());
-+                        }
-+                    }
-+                    break result;
-+                },
-+                part = inner_response_stream.select_next_some() => {
-+                    if forward_http_part(part_tx, part).await.is_err() {
-+                        anyhow::bail!(ErrorMetadata::client_disconnect());
-+                    }
-+                },
-+                log_line = log_lines.select_next_some() => {
-+                    forward_http_log_line(part_tx, log_line).await;
-+                },
++            tokio::select! {
++                biased;
++                result = &mut run => break result,
++                Some(part) = responses.recv() => forward_http_part(part_tx, part).await?,
++                Some(line) = log_lines.recv() => forward_http_log_line(part_tx, line).await,
 +            }
 +        };
++        while let Some(line) = log_lines.recv().await {
++            forward_http_log_line(part_tx, line).await;
++        }
++        while let Some(part) = responses.recv().await {
++            forward_http_part(part_tx, part).await?;
++        }
 +        validate_run_function_result(
 +            UdfType::HttpAction,
 +            *ts,
@@ -1725,39 +1647,6 @@ index 000000000..4c4ddaa5a
 +            usage_stats: Some(usage_stats.into()),
 +            http_route_unmatched,
 +        })
-+    }
-+
-+    async fn drive_and_stream_log_lines(
-+        core: &FunctionRunnerCore<RT, DeploymentStorage>,
-+        run_request_args: RunRequestArgs,
-+        function_metadata: Option<FunctionMetadata>,
-+        log_line_receiver: mpsc::UnboundedReceiver<LogLine>,
-+        part_tx: &mpsc::Sender<Result<pb::funrun::RunFunctionResponsePart, Status>>,
-+    ) -> anyhow::Result<(
-+        Option<function_runner::FunctionFinalTransaction>,
-+        udf::FunctionOutcome,
-+        usage_tracking::FunctionUsageStats,
-+    )> {
-+        let mut run_fut = Box::pin(core.run_function_no_retention_check(
-+            run_request_args,
-+            function_metadata,
-+            None,
-+        ))
-+        .fuse();
-+        let mut log_lines = UnboundedReceiverStream::new(log_line_receiver).fuse();
-+        loop {
-+            select_biased! {
-+                result = &mut run_fut => {
-+                    while let Some(log_line) = log_lines.next().await {
-+                        forward_log_line(part_tx, log_line).await;
-+                    }
-+                    return result;
-+                },
-+                maybe_line = log_lines.select_next_some() => {
-+                    forward_log_line(part_tx, maybe_line).await;
-+                },
-+            }
-+        }
 +    }
 +}
 +
@@ -1788,7 +1677,7 @@ index 000000000..4c4ddaa5a
 +async fn forward_http_part(
 +    part_tx: &mpsc::Sender<Result<pb::funrun::HttpActionResponsePart, Status>>,
 +    part: HttpActionResponsePart,
-+) -> Result<(), ()> {
++) -> anyhow::Result<()> {
 +    let message_type = match part {
 +        HttpActionResponsePart::Head(head) => {
 +            pb::common::http_action_response::MessageType::Head(head.into())
@@ -1804,7 +1693,10 @@ index 000000000..4c4ddaa5a
 +            },
 +        )),
 +    };
-+    part_tx.send(Ok(wire)).await.map_err(|_| ())
++    if part_tx.send(Ok(wire)).await.is_err() {
++        anyhow::bail!(ErrorMetadata::client_disconnect());
++    }
++    Ok(())
 +}
 +
 +fn into_status(e: anyhow::Error) -> Status {
@@ -1817,7 +1709,7 @@ index 000000000..4c4ddaa5a
 +}
 +
 +pub struct ResponseStream<T> {
-+    inner: ReceiverStream<Result<T, Status>>,
++    inner: mpsc::Receiver<Result<T, Status>>,
 +    _handle: Box<dyn SpawnHandle>,
 +}
 +
@@ -1825,7 +1717,7 @@ index 000000000..4c4ddaa5a
 +    type Item = Result<T, Status>;
 +
 +    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-+        Pin::new(&mut self.inner).poll_next(cx)
++        self.inner.poll_recv(cx)
 +    }
 +}
 +
@@ -1853,7 +1745,7 @@ index 000000000..4c4ddaa5a
 +            let _ = part_tx.send(part).await;
 +        });
 +        Ok(Response::new(ResponseStream {
-+            inner: ReceiverStream::new(part_rx),
++            inner: part_rx,
 +            _handle: handle,
 +        }))
 +    }
@@ -1877,17 +1769,17 @@ index 000000000..4c4ddaa5a
 +            let _ = part_tx.send(part).await;
 +        });
 +        Ok(Response::new(ResponseStream {
-+            inner: ReceiverStream::new(part_rx),
++            inner: part_rx,
 +            _handle: handle,
 +        }))
 +    }
 +}
 diff --git a/crates/funrun_server/src/snapshot.rs b/crates/funrun_server/src/snapshot.rs
 new file mode 100644
-index 000000000..799c28f8d
+index 000000000..f9eb58c33
 --- /dev/null
 +++ b/crates/funrun_server/src/snapshot.rs
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,485 @@
 +use std::{
 +    sync::{
 +        Arc,
@@ -1902,7 +1794,6 @@ index 000000000..799c28f8d
 +    knobs::MAX_ISOLATE_WORKERS,
 +    persistence::{
 +        index_scan_attribution::IndexScanCaller,
-+        new_static_repeatable_recent,
 +        PersistenceReader,
 +        PersistenceSnapshot,
 +        RepeatablePersistence,
@@ -1919,7 +1810,6 @@ index 000000000..799c28f8d
 +    Database,
 +    DatabaseSnapshot,
 +    FollowerOptions,
-+    FollowerRetentionManager,
 +    FollowerTailerClient,
 +    SearchNotEnabled,
 +    Snapshot,
@@ -1940,7 +1830,6 @@ index 000000000..799c28f8d
 +        FunctionRunnerCore,
 +    },
 +};
-+use futures::FutureExt;
 +use indexing::index_reader::{
 +    AttributedIndexReader,
 +    IndexReader,
@@ -2175,16 +2064,9 @@ index 000000000..799c28f8d
 +        rt: &RT,
 +        reader: &Arc<dyn PersistenceReader>,
 +    ) -> anyhow::Result<(SnapshotSource<RT>, Arc<dyn RetentionValidator>, StorageType)> {
-+        let ts = new_static_repeatable_recent(reader.as_ref()).await?;
-+        let retention_validator: Arc<dyn RetentionValidator> = Arc::new(
-+            FollowerRetentionManager::new_with_repeatable_ts(rt.clone(), reader.clone(), ts)
-+                .await?,
-+        );
-+        let snapshot = DatabaseSnapshot::load(
++        let (snapshot, retention_validator) = DatabaseSnapshot::load_recent_follower(
 +            rt.clone(),
 +            reader.clone(),
-+            ts,
-+            retention_validator.clone(),
 +            virtual_system_mapping().clone(),
 +        )
 +        .await?;
@@ -2222,14 +2104,15 @@ index 000000000..799c28f8d
 +                })
 +            },
 +            (SnapshotSource::Follower { database, tailer }, _) => {
-+                let prepare = self.prepare_follower_inputs(database, tailer, ts).fuse();
-+                let deadline = self.rt.wait(SNAPSHOT_WAIT_TIMEOUT).fuse();
-+                futures::pin_mut!(prepare, deadline);
-+                futures::select_biased! {
-+                    result = prepare => result,
-+                    _ = deadline => anyhow::bail!(ErrorMetadata::rejected_before_execution(
-+                        "FunrunSnapshotTimeout", "funrun follower did not prepare the requested snapshot",
-+                    )),
++                tokio::select! {
++                    biased;
++                    result = self.prepare_follower_inputs(database, tailer, ts) => result,
++                    () = self.rt.wait(SNAPSHOT_WAIT_TIMEOUT) => {
++                        anyhow::bail!(ErrorMetadata::rejected_before_execution(
++                            "FunrunSnapshotTimeout",
++                            "funrun follower did not prepare the requested snapshot",
++                        ))
++                    },
 +                }
 +            },
 +        }
