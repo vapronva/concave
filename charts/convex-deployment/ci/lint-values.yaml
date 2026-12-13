@@ -46,7 +46,7 @@ ha:
 
 insights:
   enabled: true
-  sinkUrl: http://bigbrain.convex-system.svc.cluster.local:8081/internal/usage
+  sinkUrl: http://rel-bigbrain.convex-system.svc.cluster.local:8082/internal/usage
 
 controlPlane:
   tokenSecretRef:

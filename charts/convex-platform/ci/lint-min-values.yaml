@@ -1,6 +1,6 @@
 ---
 deployments:
-  - name: convex-ci
+  - name: convex_ci
     namespace: convex-ci
     host: api.convex.example.com
     siteHost: convex.example.com

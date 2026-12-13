@@ -146,8 +146,8 @@ nodeAffinity:
 {{- end -}}
 
 {{- define "convex.updateStrategy" -}}
-{{- $s := .strategy | default dict -}}
-{{- $type := $s.type | default .type -}}
+{{- $s := . | default dict -}}
+{{- $type := $s.type | default "RollingUpdate" -}}
 {{- if not (has $type (list "RollingUpdate" "Recreate")) -}}
 {{- fail (printf "updateStrategy.type=%q is invalid; use RollingUpdate or Recreate" $type) -}}
 {{- end -}}
@@ -156,8 +156,8 @@ strategy:
   {{- if eq $type "RollingUpdate" }}
   {{- $ru := $s.rollingUpdate | default dict }}
   rollingUpdate:
-    maxUnavailable: {{ dig "maxUnavailable" .maxUnavailable $ru }}
-    maxSurge: {{ dig "maxSurge" .maxSurge $ru }}
+    maxUnavailable: {{ dig "maxUnavailable" 0 $ru }}
+    maxSurge: {{ dig "maxSurge" 1 $ru }}
   {{- end }}
 {{- end -}}
 
@@ -354,16 +354,25 @@ seccompProfile:
 {{- ternary .Values.backend.actionUserTimeoutSeconds 600 (eq (include "convex.set" .Values.backend.actionUserTimeoutSeconds) "1") | int64 -}}
 {{- end -}}
 
+{{- define "convex.positive" -}}
+{{- if lt (int64 .value) 1 -}}
+{{- fail (printf "%s=%v must be positive: zero admits nothing while the probes stay green" .name .value) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "convex.backendTunableEnv" -}}
 {{- if include "convex.set" .Values.backend.concurrency.queries }}
+{{- include "convex.positive" (dict "name" "backend.concurrency.queries" "value" .Values.backend.concurrency.queries) }}
 - name: APPLICATION_MAX_CONCURRENT_QUERIES
   value: {{ int64 .Values.backend.concurrency.queries | quote }}
 {{- end }}
 {{- if include "convex.set" .Values.backend.concurrency.mutations }}
+{{- include "convex.positive" (dict "name" "backend.concurrency.mutations" "value" .Values.backend.concurrency.mutations) }}
 - name: APPLICATION_MAX_CONCURRENT_MUTATIONS
   value: {{ int64 .Values.backend.concurrency.mutations | quote }}
 {{- end }}
 {{- if include "convex.set" .Values.backend.concurrency.v8Actions }}
+{{- include "convex.positive" (dict "name" "backend.concurrency.v8Actions" "value" .Values.backend.concurrency.v8Actions) }}
 - name: APPLICATION_MAX_CONCURRENT_V8_ACTIONS
   value: {{ int64 .Values.backend.concurrency.v8Actions | quote }}
 {{- end }}
@@ -372,6 +381,7 @@ seccompProfile:
   value: {{ int64 .Values.backend.httpTimeoutSeconds | quote }}
 {{- end }}
 {{- if include "convex.set" .Values.backend.maxConcurrentRequests }}
+{{- include "convex.positive" (dict "name" "backend.maxConcurrentRequests" "value" .Values.backend.maxConcurrentRequests) }}
 - name: HTTP_SERVER_MAX_CONCURRENT_REQUESTS
   value: {{ int64 .Values.backend.maxConcurrentRequests | quote }}
 {{- end }}

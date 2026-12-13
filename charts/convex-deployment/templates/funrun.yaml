@@ -25,7 +25,7 @@ spec:
   {{- if not .Values.funrun.hpa.enabled }}
   replicas: {{ .Values.funrun.replicas }}
   {{- end }}
-  {{- include "convex.updateStrategy" (dict "strategy" .Values.funrun.updateStrategy "type" "RollingUpdate" "maxUnavailable" 0 "maxSurge" 1) | nindent 2 }}
+  {{- include "convex.updateStrategy" .Values.funrun.updateStrategy | nindent 2 }}
   selector:
     matchLabels:
       {{- include "convex.componentSelectorLabels" (dict "ctx" . "component" "funrun") | nindent 6 }}
