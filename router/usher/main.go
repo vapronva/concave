@@ -28,7 +28,7 @@ import (
 
 const (
 	bodyReadLimit           = 4096
-	defaultMaxBodyBytes     = 200_000_000
+	defaultMaxBodyBytes     = 500_000_000
 	followerGateHeader      = "X-Concave-Follower-Gate"
 	upstreamDialTimeout     = 5 * time.Second
 	upstreamKeepAlive       = 15 * time.Second
@@ -37,7 +37,6 @@ const (
 	sockoptTCPUserTimeout   = 0x12
 	resolveTimeout          = 3 * time.Second
 	resolveInterval         = 60 * time.Second
-	nudgeCoalesceInterval   = 1 * time.Second
 	fastResolveInterval     = 5 * time.Second
 	readHeaderTimeout       = 10 * time.Second
 	idleTimeout             = 150 * time.Second
@@ -94,12 +93,11 @@ type tracker struct {
 	client         *http.Client
 	proxyTransport *http.Transport
 	resolveCh      chan struct{}
-	resolveMu      sync.Mutex
-	nextResolve    time.Time
+	resolveNudge   throttle
 	pollGate       stateGate
 	streamGate     stateGate
-	upstreamErrLog logThrottle
-	noLeaderLog    logThrottle
+	upstreamErrLog throttle
+	noLeaderLog    throttle
 	proxyBuffers   bufferPool
 	resolved       atomic.Bool
 	applyMu        sync.Mutex
@@ -170,18 +168,18 @@ func (p *bufferPool) Get() []byte {
 
 func (p *bufferPool) Put(b []byte) { p.pool.Put(&b) }
 
-type logThrottle struct {
+type throttle struct {
 	mu   sync.Mutex
 	last time.Time
 }
 
-func (l *logThrottle) allow() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if time.Since(l.last) < time.Second {
+func (th *throttle) allow() bool {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if time.Since(th.last) < time.Second {
 		return false
 	}
-	l.last = time.Now()
+	th.last = time.Now()
 	return true
 }
 
@@ -470,6 +468,7 @@ func (t *tracker) serveHTTP(w http.ResponseWriter, r *http.Request, site bool) {
 		if t.noLeaderLog.allow() {
 			log.Printf("usher: %s no leader available", t.host)
 		}
+		t.nudgeResolve()
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
@@ -601,14 +600,9 @@ func (t *tracker) resolveWithTimeout(ctx context.Context) {
 }
 
 func (t *tracker) nudgeResolve() {
-	t.resolveMu.Lock()
-	if time.Now().Before(t.nextResolve) {
-		t.resolveMu.Unlock()
-		return
+	if t.resolveNudge.allow() {
+		t.wakeResolve()
 	}
-	t.nextResolve = time.Now().Add(nudgeCoalesceInterval)
-	t.resolveMu.Unlock()
-	t.wakeResolve()
 }
 
 func (t *tracker) wakeResolve() {
@@ -621,6 +615,7 @@ func (t *tracker) wakeResolve() {
 func newControlPlaneTransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // usher never replaces http.DefaultTransport
 	tr.Proxy = nil
+	tr.DialContext = (&net.Dialer{Timeout: resolveTimeout}).DialContext
 	tr.ResponseHeaderTimeout = resolveTimeout
 	tr.DisableKeepAlives = true
 	return tr

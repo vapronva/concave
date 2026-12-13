@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -216,33 +217,37 @@ func TestServeHTTP_UnmarkedMisdirectedPassesThroughUntouched(t *testing.T) {
 	}
 }
 
-func TestServeHTTP_UnavailableLeaderReturns503WithRetryAfter(t *testing.T) {
+func TestServeHTTP_UnavailableLeaderReturns503AndNudgesResolve(t *testing.T) {
 	t.Parallel()
-	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	deadURL := dead.URL
-	dead.Close()
-	tr := &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
-	expect503 := func(state string) {
+	newTracker := func() *tracker {
+		return &tracker{host: "api.example", resolveCh: make(chan struct{}, 1), proxyTransport: newProxyTransport()}
+	}
+	deadLeader := newTracker()
+	deadLeader.proxyTransport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, syscall.ECONNREFUSED
+	}
+	if !deadLeader.setLeader("http://10.0.0.1:3210") {
+		t.Fatal("setLeader should install proxy")
+	}
+	for _, c := range []struct {
+		state string
+		tr    *tracker
+	}{{"no leader", newTracker()}, {"dead leader", deadLeader}} {
 		rr := httptest.NewRecorder()
-		tr.serveHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/query", nil), false)
+		c.tr.serveHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/query", nil), false)
 		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
 			t.Fatalf(
 				"%s: status=%d Retry-After=%q, want 503 with Retry-After 1",
-				state,
+				c.state,
 				rr.Code,
 				rr.Header().Get("Retry-After"),
 			)
 		}
-	}
-	expect503("no leader")
-	if !tr.setLeader(deadURL) {
-		t.Fatal("setLeader should install proxy")
-	}
-	expect503("dead leader")
-	select {
-	case <-tr.resolveCh:
-	case <-time.After(time.Second):
-		t.Fatal("dead-leader transport error did not nudge resolution")
+		select {
+		case <-c.tr.resolveCh:
+		default:
+			t.Fatalf("%s: the 503 did not nudge resolution", c.state)
+		}
 	}
 }
 
@@ -638,35 +643,37 @@ func TestApplyLeader_PollsOwnEpochTransitions(t *testing.T) {
 
 func TestConsumeStream_IdleWatchdogCancelsSilentStream(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		for i := 1; i <= 10; i++ {
-			_, _ = fmt.Fprintf(w, "event: leader\ndata: {\"leaderUrl\":\"http://10.0.0.%d:3210\",\"seq\":%d}\n\n", i, i)
-			_ = http.NewResponseController(w).Flush()
-			time.Sleep(50 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for i := 1; i <= 10; i++ {
+				_, _ = fmt.Fprintf(
+					w,
+					"event: leader\ndata: {\"leaderUrl\":\"http://10.0.0.%d:3210\",\"seq\":%d}\n\n",
+					i,
+					i,
+				)
+				_ = http.NewResponseController(w).Flush()
+				time.Sleep(50 * time.Millisecond)
+			}
+			<-r.Context().Done()
+		}))
+		tr := &tracker{
+			host:           "api.example",
+			streamIdle:     300 * time.Millisecond,
+			client:         srv.Client(),
+			proxyTransport: newProxyTransport(),
 		}
-		<-r.Context().Done()
-	}))
-	defer srv.Close()
-	tr := &tracker{
-		host:           "api.example",
-		streamIdle:     300 * time.Millisecond,
-		client:         &http.Client{},
-		proxyTransport: newProxyTransport(),
-	}
-	done := make(chan struct{})
-	go func() {
-		tr.consumeStream(context.Background(), srv.URL)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("idle watchdog did not cancel the silent stream")
-	}
-	if got := leaderSnapshot(tr); got != "http://10.0.0.10:3210" {
-		t.Fatalf("leader=%q want every event applied before the stream went silent", got)
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		tr.consumeStream(ctx, "http://bigbrain/leader-stream")
+		if ctx.Err() != nil {
+			t.Fatal("idle watchdog did not cancel the silent stream")
+		}
+		if got := leaderSnapshot(tr); got != "http://10.0.0.10:3210" {
+			t.Fatalf("leader=%q want every event applied before the stream went silent", got)
+		}
+	})
 }
 
 func TestNewMux_HealthzOnlyOnUnknownHosts(t *testing.T) {
