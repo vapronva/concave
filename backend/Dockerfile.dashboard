@@ -2,7 +2,7 @@ ARG TOOLS_IMAGE=docker.horse/ci/on-alpine/tools:1
 
 FROM $TOOLS_IMAGE AS tools
 
-FROM docker.io/library/node:24.22.3-trixie-slim AS build
+FROM docker.io/library/node:24.24.0-trixie-slim AS build
 
 ARG MIRROR_DEBIAN_URL=""
 
@@ -15,9 +15,9 @@ RUN echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 && \
       apt-get install --assume-yes --no-install-recommends curl git python3 && \
       rm --recursive --force /var/lib/apt/lists/*
 
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.13.15
 
-ARG UV_SHA256=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+ARG UV_SHA256=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
 
 RUN <<EOF
 set -o errexit -o nounset -o xtrace
@@ -67,7 +67,7 @@ ENV NEXT_PUBLIC_LOAD_MONACO_INTERNALLY=${NEXT_PUBLIC_LOAD_MONACO_INTERNALLY}
 
 RUN turbo run build --filter=dashboard-self-hosted...
 
-FROM docker.io/library/node:24.22.3-trixie-slim
+FROM docker.io/library/node:24.24.0-trixie-slim
 
 LABEL org.opencontainers.image.source=https://git.horse/vapronva/concave
 

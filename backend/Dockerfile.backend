@@ -21,9 +21,9 @@ pkg-base-setup
 apt-get install --assume-yes cmake clang curl pkg-config git protobuf-compiler python3
 EOF
 
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.13.15
 
-ARG UV_SHA256=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+ARG UV_SHA256=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
 
 RUN <<EOF
 set -o errexit -o nounset -o xtrace
@@ -53,7 +53,7 @@ COPY apply-patches.sh /tmp/apply-patches.sh
 
 RUN PATCHES_DIR=/tmp/patches/backend UPSTREAM_PIN=/tmp/patches/UPSTREAM bash /tmp/apply-patches.sh /convex
 
-ARG NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
 
 RUN <<EOF
 set -o errexit -o nounset -o xtrace
