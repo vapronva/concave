@@ -12,6 +12,8 @@ ARG MIRROR_DEBIAN_URL=""
 
 ARG MIRROR_DEBIAN_FALLBACK_URL=""
 
+ARG MIRROR_GIT_URL=""
+
 COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
 
 RUN <<EOF
