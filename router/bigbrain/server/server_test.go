@@ -111,37 +111,42 @@ func TestServer_LeaderStreamSkipsUnpublishedSnapshot(t *testing.T) {
 	})
 }
 
-func TestServer_ShutdownClosesLeaderStream(t *testing.T) {
+func TestServer_ShutdownEndsIdleLeaderStreamCleanly(t *testing.T) {
 	t.Parallel()
-	reg := registry.New()
-	reg.EnsureDeployment("dev", "convex-dev")
-	reg.Update("dev", "backend-0", "http://10.0.0.1:3210")
-	srv := server.New(reg, insights.New(10), nil, slog.New(slog.DiscardHandler))
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	resp, err := http.Get(ts.URL + "/registry/deployments/dev/leader-stream")
-	if err != nil {
-		t.Fatalf("subscribe: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("stream: want 200, got %d", resp.StatusCode)
-	}
-	buf := make([]byte, 1)
-	if _, rerr := resp.Body.Read(buf); rerr != nil {
-		t.Fatalf("read initial event: %v", rerr)
-	}
-	srv.Shutdown()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(io.Discard, resp.Body)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown did not close the connected leader-stream client")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := registry.New()
+		reg.EnsureDeployment("dev", "convex-dev")
+		reg.Update("dev", "backend-0", "http://10.0.0.1:3210")
+		srv := server.New(reg, insights.New(10), nil, slog.New(slog.DiscardHandler))
+		ts := httptest.NewTestServer(t, srv.Handler())
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodGet,
+			"http://bigbrain/registry/deployments/dev/leader-stream",
+			nil,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("stream: want 200, got %d", resp.StatusCode)
+		}
+		if _, err = resp.Body.Read(make([]byte, 1)); err != nil {
+			t.Fatalf("read initial event: %v", err)
+		}
+		time.Sleep(11 * time.Second)
+		srv.Shutdown()
+		if _, err = io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatalf("shutdown after the last frame's write deadline must end the stream with a clean EOF: %v", err)
+		}
+	})
 }
 
 func TestServer_UsageEndpointsRequireTheDeploymentToken(t *testing.T) {

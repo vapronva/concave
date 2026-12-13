@@ -2,7 +2,7 @@ ARG TOOLS_IMAGE=docker.horse/ci/on-alpine/tools:1
 
 FROM $TOOLS_IMAGE AS tools
 
-FROM docker.io/library/golang:1.27.4-alpine3.24 AS build
+FROM docker.io/library/golang:1.27.5-alpine3.25 AS build
 
 WORKDIR /src
 
@@ -27,7 +27,7 @@ COPY . .
 
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o /bigbrain .
 
-FROM docker.io/library/alpine:3.24
+FROM docker.io/library/alpine:3.25
 
 ARG MIRROR_ALPINE_URL=""
 

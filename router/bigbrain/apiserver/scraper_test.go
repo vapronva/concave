@@ -71,6 +71,22 @@ func TestScrapeAll_MergesAcrossNamespaces(t *testing.T) {
 	if v.Value.MilliValue() != 50_000 {
 		t.Fatalf("want 50%% utilization (50000m), got %s", v.Value.String())
 	}
+	broken := metricsServerPort(t, "")
+	s.cs = fake.NewClientset(funrunPod("ns1", "funrun-a", broken), funrunPod("ns2", "funrun-b", broken))
+	s.scrapeAll(context.Background())
+	if got := cachedPods(prov, a, b); got[a] || got[b] {
+		t.Fatalf("a cycle whose every scrape fails must clear the cache, not freeze it, got %v", got)
+	}
+	list, err := prov.GetMetricBySelector(
+		context.Background(),
+		"ns1",
+		labels.Everything(),
+		funrunMetric(),
+		labels.Everything(),
+	)
+	if err != nil || list.Items == nil || len(list.Items) != 0 {
+		t.Fatalf("a cleared cache must serve a non-nil empty list, got %+v err=%v", list, err)
+	}
 }
 
 func TestScrapeAll_ZeroTotalThreadsDropsPodFromCache(t *testing.T) {

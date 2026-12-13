@@ -174,12 +174,12 @@ func (c *Controller) step(ctx context.Context, name, ns string, st *deploymentSt
 			prior:           st.failback,
 		},
 	})
-	streak, emptyStreak, retain := c.commitState(st, dec, len(obs) == 0, now)
+	retain := c.commitState(st, dec, len(obs) == 0, now)
 	if len(obs) == 0 {
-		c.actEmptyDiscovery(ctx, name, ns, st, emptyStreak)
+		c.actEmptyDiscovery(ctx, name, ns, st)
 		return
 	}
-	c.act(ctx, name, st, dec, streak, retain, now)
+	c.act(ctx, name, st, dec, retain, now)
 }
 
 func (st *deploymentState) setDiscoveryDown(down bool) bool {
@@ -248,7 +248,7 @@ func (st *deploymentState) recordPromoteAttempt(pod string, at time.Time) {
 	st.promoteAttempts[pod] = at
 }
 
-func (c *Controller) commitState(st *deploymentState, dec decision, emptyList bool, now time.Time) (int, int, bool) {
+func (c *Controller) commitState(st *deploymentState, dec decision, emptyList bool, now time.Time) bool {
 	st.failback = dec.failbackState
 	if emptyList {
 		st.emptyStreak++
@@ -285,7 +285,7 @@ func (c *Controller) commitState(st *deploymentState, dec decision, emptyList bo
 	default:
 		st.incumbentUnreachableSince, st.incumbentLiveSince = time.Time{}, time.Time{}
 	}
-	return st.leaderlessStreak, st.emptyStreak, retain
+	return retain
 }
 
 func (c *Controller) pollAll(ctx context.Context, name string, pods []k8sclient.Backend) []observation {

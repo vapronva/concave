@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"git.horse/vapronva/concave/router/bigbrain/backend"
-	"git.horse/vapronva/concave/router/bigbrain/k8sclient"
 	"git.horse/vapronva/concave/router/bigbrain/registry"
 )
 
@@ -51,7 +50,7 @@ func (f *fleet) take() []string {
 }
 
 func (f *fleet) at(o observation) observation {
-	o.be = k8sclient.Backend{Pod: o.be.Pod, URL: f.urls[o.be.Pod], Priority: o.be.Priority, Restarts: o.be.Restarts}
+	o.be.URL = f.urls[o.be.Pod]
 	return o
 }
 
@@ -62,30 +61,26 @@ func TestScenario_ActuationAcrossTicks(t *testing.T) {
 	reg := registry.New()
 	reg.EnsureDeployment("dev", "convex-dev")
 	c := New(
-		withConfig(func(c *Config) { c.ActuationTimeout = 300 * time.Millisecond }),
+		withConfig(func(c *Config) { c.ActuationTimeout = time.Second }),
 		nil,
 		backend.New(nil),
 		reg,
 		quietLogger(),
 	)
 	st := &deploymentState{}
-	t0 := time.Unix(1000, 0)
-	tick := func(at time.Duration, in ...observation) {
+	step := func(now time.Time, in ...observation) {
 		for i := range in {
 			in[i] = f.at(in[i])
 		}
-		c.step(context.Background(), "dev", "convex-dev", st, in, t0.Add(at))
+		c.step(context.Background(), "dev", "convex-dev", st, in, now)
 	}
+	t0 := time.Now().Add(-time.Minute)
+	tick := func(at time.Duration, in ...observation) { step(t0.Add(at), in...) }
+	tickNow := func(in ...observation) { step(time.Now(), in...) }
 	expect := func(step string, want ...string) {
 		t.Helper()
-		got := f.take()
-		if len(got) != len(want) {
+		if got := f.take(); !slices.Equal(got, want) {
 			t.Fatalf("%s: calls %v, want %v", step, got, want)
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("%s: calls %v, want %v", step, got, want)
-			}
 		}
 	}
 	leader := withPriority(obs("standby", true, 100, 10), 0)
@@ -106,26 +101,26 @@ func TestScenario_ActuationAcrossTicks(t *testing.T) {
 	b := withPriority(obs("standby", false, 100, -1), 0)
 	gone := unreachable("standby")
 	gone.refused = true
-	for i := range 3 {
-		tick(time.Duration(40+2*i)*time.Second, a, gone)
+	for range 3 {
+		tickNow(a, gone)
 	}
 	expect("leaderless debounce then promote the preferred pod", "primary/instance/promote")
-	tick(46*time.Second, unreachable("primary"), b)
+	tickNow(unreachable("primary"), b)
 	expect("an accepted promote seeds the transition memory through a blip")
-	tick(48*time.Second, a, b)
+	tickNow(a, b)
 	expect("a failed promotion rotates to the next candidate", "standby/instance/promote")
 	f.mu.Lock()
 	f.stall["standby/instance/promote"] = true
 	f.mu.Unlock()
-	tick(50*time.Second, a, b)
+	tickNow(a, b)
 	expect("rotation returns to the least recently attempted", "primary/instance/promote")
-	tick(52*time.Second, a, b)
+	tickNow(a, b)
 	expect("standby promote stalls", "standby/instance/promote")
-	tick(54*time.Second, a, unreachable("standby"))
+	tickNow(a, unreachable("standby"))
 	expect("a sent promote with an unknown outcome seeds the memory")
-	tick(56*time.Second, withPriority(obs("primary", true, 100, 20), 100), b)
-	for i := range 3 {
-		tick(time.Duration(58+2*i)*time.Second, unreachable("primary"), b)
+	tickNow(withPriority(obs("primary", true, 100, 20), 100), b)
+	for range 3 {
+		tickNow(unreachable("primary"), b)
 	}
 	expect("an unreachable incumbent is held through its grace")
 }
@@ -155,7 +150,7 @@ func TestScenario_LeaderlessPublication(t *testing.T) {
 		{"fresh bigbrain, timed out, promote aborted", unreachable("P"), true, promoteAborted, []string{"425"}},
 		{"fresh bigbrain, timed out, promote accepted", unreachable("P"), true, promoteAccepted, []string{"425", "S"}},
 	}
-	t0 := time.Unix(1000, 0)
+	t0 := time.Now()
 	for _, tc := range cases {
 		f := newFleet(t, "P", "S")
 		reg := registry.New()

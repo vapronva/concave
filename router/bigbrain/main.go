@@ -1,13 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,8 +51,8 @@ func run() int {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 	klog.SetSlogLogger(log)
-	addr := env("BIGBRAIN_ADDR", defaultAddr)
-	reg, controlPlaneTokens, usageTokens, err := buildRegistry(env("BIGBRAIN_DEPLOYMENTS", ""), log)
+	addr := cmp.Or(os.Getenv("BIGBRAIN_ADDR"), defaultAddr)
+	reg, controlPlaneTokens, usageTokens, err := buildRegistry(os.Getenv("BIGBRAIN_DEPLOYMENTS"), log)
 	if err != nil {
 		return 1
 	}
@@ -60,7 +63,9 @@ func run() int {
 	}
 	cfg := electionConfigFromEnv()
 	insightsRingCap := envInt("BIGBRAIN_INSIGHTS_RING_CAP", defaultInsightsRingCap)
-	if err = validateRuntimeConfig(insightsRingCap, log); err != nil {
+	if insightsRingCap <= 0 {
+		log.Error("bigbrain: invalid BIGBRAIN_INSIGHTS_RING_CAP",
+			"err", fmt.Sprintf("insights ring cap must be > 0, got %d", insightsRingCap))
 		return 1
 	}
 	ctrl := election.New(cfg, k8s, backend.New(controlPlaneTokens), reg, log)
@@ -135,15 +140,6 @@ func buildRegistry(
 	return reg, controlPlaneTokens, usageTokens, nil
 }
 
-func validateRuntimeConfig(insightsRingCap int, log *slog.Logger) error {
-	if insightsRingCap <= 0 {
-		err := fmt.Errorf("insights ring cap must be > 0, got %d", insightsRingCap)
-		log.Error("bigbrain: invalid BIGBRAIN_INSIGHTS_RING_CAP", "err", err)
-		return err
-	}
-	return nil
-}
-
 func shutdown(
 	httpSrv *http.Server,
 	srv *server.Server,
@@ -183,19 +179,13 @@ func startMetricsAPIServer(
 		return nil
 	}
 	prov := apiserver.NewProvider()
-	seen := make(map[string]struct{}, len(reg.Names()))
-	namespaces := make([]string, 0, len(reg.Names()))
+	seen := make(map[string]struct{})
 	for _, name := range reg.Names() {
-		ns, ok := reg.Namespace(name)
-		if !ok {
-			continue
+		if ns, ok := reg.Namespace(name); ok {
+			seen[ns] = struct{}{}
 		}
-		if _, dup := seen[ns]; dup {
-			continue
-		}
-		seen[ns] = struct{}{}
-		namespaces = append(namespaces, ns)
 	}
+	namespaces := slices.Collect(maps.Keys(seen))
 	securePort := envInt("BIGBRAIN_METRICS_APISERVER_PORT", defaultMetricsAPIServerPort)
 	if securePort < 1 || securePort > 65535 {
 		badEnv("BIGBRAIN_METRICS_APISERVER_PORT", strconv.Itoa(securePort), errors.New("must be in 1..65535"))
@@ -234,7 +224,7 @@ func loadDeploymentTokens(
 	usageTokens := make(map[string]string, len(deployments))
 	for i, d := range deployments {
 		name := fmt.Sprintf("BIGBRAIN_CONTROL_PLANE_TOKEN_%d", i)
-		token := env(name, "")
+		token := os.Getenv(name)
 		if token == "" {
 			return nil, nil, fmt.Errorf("deployment %s (index %d) has no %s", d.name, i, name)
 		}
@@ -244,7 +234,7 @@ func loadDeploymentTokens(
 		controlPlaneTokens[d.name] = token
 		controlPlaneOwner[token] = d.name
 		name = fmt.Sprintf("BIGBRAIN_USAGE_TOKEN_%d", i)
-		if usage := env(name, ""); usage != "" {
+		if usage := os.Getenv(name); usage != "" {
 			if !headerSafe(usage) {
 				return nil, nil, fmt.Errorf("%s contains whitespace or control characters", name)
 			}
@@ -329,13 +319,6 @@ func parseDeployments(s string) ([]deploymentRef, error) {
 		out = append(out, deploymentRef{name: name, namespace: ns})
 	}
 	return out, nil
-}
-
-func env(k, d string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return d
 }
 
 func envInt(k string, d int) int {

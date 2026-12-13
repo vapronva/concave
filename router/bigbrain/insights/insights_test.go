@@ -88,6 +88,19 @@ func TestRingEvictionSparesGroupsBelowTheirShare(t *testing.T) {
 	}
 }
 
+func TestRingEvictsOldestTimestampAcrossLateArrivals(t *testing.T) {
+	t.Parallel()
+	i := insights.New(2)
+	_, _ = i.Ingest("p", testLimits(), events(t, `[
+		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"first","timestamp":1796000000020}},
+		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"late","timestamp":1796000000010}},
+		{"FunctionCall":{"is_occ":true,"udf_id":"f","id":"new","timestamp":1796000000030}}]`))
+	body := bodiesByKindAndFunction(t, i, "p")["occRetried f"]
+	if !strings.Contains(body, `"id":"first"`) || !strings.Contains(body, `"id":"new"`) {
+		t.Fatalf("expected the two newest events, got %s", body)
+	}
+}
+
 func TestRingEvictionAgesOutAnOlderStorm(t *testing.T) {
 	t.Parallel()
 	i := insights.New(10)

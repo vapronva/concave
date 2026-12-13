@@ -8,16 +8,14 @@ import (
 
 type deployment struct {
 	namespace string
-	leaderPod string
-	leaderURL string
-	seq       uint64
+	event     LeaderEvent
+	subs      map[chan LeaderEvent]struct{}
 }
 
 type Registry struct {
 	mu    sync.RWMutex
 	epoch uint64
 	deps  map[string]*deployment
-	subs  map[string]map[chan LeaderEvent]struct{}
 }
 
 type LeaderEvent struct {
@@ -37,24 +35,24 @@ func New() *Registry {
 	return &Registry{
 		epoch: newEpoch(),
 		deps:  make(map[string]*deployment),
-		subs:  make(map[string]map[chan LeaderEvent]struct{}),
 	}
 }
 
 func newEpoch() uint64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
-	if e := binary.LittleEndian.Uint64(b[:]); e != 0 {
-		return e
-	}
-	return 1
+	return max(binary.LittleEndian.Uint64(b[:]), 1)
 }
 
 func (r *Registry) EnsureDeployment(name, ns string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.deps[name]; !ok {
-		r.deps[name] = &deployment{namespace: ns}
+		r.deps[name] = &deployment{
+			namespace: ns,
+			event:     LeaderEvent{Name: name, Epoch: r.epoch},
+			subs:      make(map[chan LeaderEvent]struct{}),
+		}
 	}
 }
 
@@ -85,27 +83,18 @@ func (r *Registry) Update(name, leaderPod, leaderURL string) {
 	if !ok {
 		return
 	}
-	changed := d.leaderPod != leaderPod || d.leaderURL != leaderURL || d.seq == 0
-	d.leaderPod = leaderPod
-	d.leaderURL = leaderURL
-	if !changed {
+	if d.event.LeaderPod == leaderPod && d.event.LeaderURL == leaderURL && d.event.Seq != 0 {
 		return
 	}
-	d.seq++
-	ev := r.event(name, d)
-	for ch := range r.subs[name] {
+	d.event.LeaderPod = leaderPod
+	d.event.LeaderURL = leaderURL
+	d.event.Seq++
+	for ch := range d.subs {
 		select {
-		case ch <- ev:
+		case <-ch:
 		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- ev:
-			default:
-			}
 		}
+		ch <- d.event
 	}
 }
 
@@ -116,42 +105,32 @@ func (r *Registry) Leader(name string) (LeaderEvent, bool) {
 	if !present {
 		return LeaderEvent{Name: name, Epoch: r.epoch}, false
 	}
-	return r.event(name, d), d.leaderURL != ""
-}
-
-func (r *Registry) event(name string, d *deployment) LeaderEvent {
-	return LeaderEvent{Name: name, LeaderPod: d.leaderPod, LeaderURL: d.leaderURL, Seq: d.seq, Epoch: r.epoch}
+	return d.event, d.event.LeaderURL != ""
 }
 
 func (r *Registry) Published(name string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	d, ok := r.deps[name]
-	return ok && d.seq != 0
+	return ok && d.event.Seq != 0
 }
 
 func (r *Registry) Subscribe(name string) (<-chan LeaderEvent, func(), bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.deps[name]
-	if !ok {
-		return nil, nil, false
-	}
-	if len(r.subs[name]) >= maxSubscribersPerDeployment {
+	if !ok || len(d.subs) >= maxSubscribersPerDeployment {
 		return nil, nil, false
 	}
 	ch := make(chan LeaderEvent, subscriberBuffer)
-	if r.subs[name] == nil {
-		r.subs[name] = make(map[chan LeaderEvent]struct{})
-	}
-	r.subs[name][ch] = struct{}{}
-	if d.seq != 0 {
-		ch <- r.event(name, d)
+	d.subs[ch] = struct{}{}
+	if d.event.Seq != 0 {
+		ch <- d.event
 	}
 	cancel := func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		delete(r.subs[name], ch)
+		delete(d.subs, ch)
 	}
 	return ch, cancel, true
 }

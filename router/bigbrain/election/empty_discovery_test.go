@@ -46,8 +46,9 @@ func TestReconcile_EmptyDiscoveryDebounceClearsRetainedLeader(t *testing.T) {
 	if incumbent, streak := st.incumbentPod, st.leaderlessStreak; incumbent != "" || streak != 0 {
 		t.Fatalf("retained leader state must be cleared, got incumbent=%q leaderlessStreak=%d", incumbent, streak)
 	}
-	if _, empty, _ := c.commitState(st, decision{liveLeaderCount: 1}, false, time.Now()); empty != 0 {
-		t.Fatalf("non-empty discovery must reset the empty streak, got %d", empty)
+	c.commitState(st, decision{liveLeaderCount: 1}, false, time.Now())
+	if st.emptyStreak != 0 {
+		t.Fatalf("non-empty discovery must reset the empty streak, got %d", st.emptyStreak)
 	}
 }
 

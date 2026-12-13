@@ -141,10 +141,10 @@ func (s *Server) handleUsageQuery(w http.ResponseWriter, r *http.Request) {
 	from := q.Get("from")
 	to := q.Get("to")
 	if to == "" {
-		to = now.Format("2006-01-02")
+		to = now.Format(time.DateOnly)
 	}
 	if from == "" {
-		from = now.AddDate(0, 0, -3).Format("2006-01-02")
+		from = now.AddDate(0, 0, -3).Format(time.DateOnly)
 	}
 	out, err := s.ins.Query(dep, from, to)
 	if err != nil {

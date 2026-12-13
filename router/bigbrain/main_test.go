@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,13 +19,8 @@ func TestParseDeployments(t *testing.T) {
 		{name: "b", namespace: "b"},
 		{name: "c", namespace: "ns-c"},
 	}
-	if len(got) != len(want) {
-		t.Fatalf("want %d deployments, got %+v", len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("entry %d: want %+v, got %+v", i, want[i], got[i])
-		}
+	if !slices.Equal(got, want) {
+		t.Fatalf("want %+v, got %+v", want, got)
 	}
 	for _, in := range []string{"=ns", "a=1, =2", " = ", "a=1,a=2", "a,a", "a=x,b=y,a=z"} {
 		if _, perr := parseDeployments(in); perr == nil {

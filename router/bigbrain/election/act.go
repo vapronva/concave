@@ -11,12 +11,11 @@ func (c *Controller) act(
 	name string,
 	st *deploymentState,
 	d decision,
-	streak int,
 	retain bool,
 	now time.Time,
 ) {
 	if d.liveLeaderCount == 0 {
-		c.actLeaderless(ctx, name, st, d, streak, retain, now)
+		c.actLeaderless(ctx, name, st, d, retain, now)
 		return
 	}
 	if len(d.demotes) > 0 {
@@ -34,7 +33,8 @@ func (c *Controller) act(
 	}
 }
 
-func (c *Controller) actEmptyDiscovery(ctx context.Context, name, ns string, st *deploymentState, streak int) {
+func (c *Controller) actEmptyDiscovery(ctx context.Context, name, ns string, st *deploymentState) {
+	streak := st.emptyStreak
 	switch {
 	case streak < c.cfg.EmptyDiscoveryDebounce:
 		c.log.WarnContext(ctx, "election: discovery returned no backend pods; retaining last-known leader",
@@ -52,10 +52,10 @@ func (c *Controller) actLeaderless(
 	name string,
 	st *deploymentState,
 	d decision,
-	streak int,
 	retain bool,
 	now time.Time,
 ) {
+	streak := st.leaderlessStreak
 	if streak < c.cfg.PromoteDebounce {
 		return
 	}
@@ -64,10 +64,10 @@ func (c *Controller) actLeaderless(
 			"deployment", name, "streak", streak, "grace", c.cfg.UnreachableLeaderGrace)
 		return
 	}
+	if !d.keepIncumbent {
+		c.setLeader(name, st, "", "")
+	}
 	if d.promoteTarget == nil {
-		if !d.keepIncumbent {
-			c.setLeader(name, st, "", "")
-		}
 		if d.hasTransitioning {
 			c.log.InfoContext(ctx, "election: leaderless; a pod is mid-transition",
 				"deployment", name, "streak", streak)
@@ -76,9 +76,6 @@ func (c *Controller) actLeaderless(
 		c.log.WarnContext(ctx, "election: leaderless and no promotable standby",
 			"deployment", name, "streak", streak, "keptIncumbent", d.keepIncumbent)
 		return
-	}
-	if !d.keepIncumbent {
-		c.setLeader(name, st, "", "")
 	}
 	target := *d.promoteTarget
 	st.recordPromoteAttempt(target.be.Pod, now)
